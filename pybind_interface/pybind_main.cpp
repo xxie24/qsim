@@ -21,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../lib/bitstring.h"
@@ -32,9 +33,36 @@
 #include "../lib/qtrajectory.h"
 #include "../lib/run_qsimh.h"
 
+#ifdef QSIM_CPU_GATE_BATCH
+#include "../lib/run_qsim_gate_batch.h"
+#endif
+
 using namespace qsim;
 
 namespace {
+
+// Runs a noiseless circuit using the requested backend.
+template <typename... Args>
+bool RunCircuit(const py::dict& options,
+                const Factory::RunnerParameter& param, const Factory& factory,
+                Args&&... args) {
+#ifdef QSIM_CPU_GATE_BATCH
+  if (options.contains("gb") && options["gb"].cast<bool>()) {
+    using BatchRunner =
+        QSimGateBatchRunner<IO, MultiQubitGateFuser<IO>, Factory>;
+    BatchRunner::Parameter batch_param;
+    batch_param.max_fused_size = param.max_fused_size;
+    batch_param.verbosity = param.verbosity;
+    batch_param.seed = param.seed;
+    batch_param.num_threads = ParseOptions<unsigned>(options, "t");
+    if (options.contains("gbt") && !options["gbt"].is_none()) {
+      batch_param.tile_qubits = options["gbt"].cast<unsigned>();
+    }
+    return BatchRunner::Run(batch_param, factory, std::forward<Args>(args)...);
+  }
+#endif
+  return Factory::Runner::Run(param, factory, std::forward<Args>(args)...);
+}
 
 Circuit<Factory::Operation> getCircuit(const py::dict &options) {
   try {
@@ -323,7 +351,6 @@ std::vector<std::complex<float>> qsim_simulate(const py::dict &options) {
   }
 
   using Simulator = Factory::Simulator;
-  using Runner = Factory::Runner;
   using RunnerParameter = Factory::RunnerParameter;
   using StateSpace = Simulator::StateSpace;
   using State = StateSpace::State;
@@ -356,7 +383,7 @@ std::vector<std::complex<float>> qsim_simulate(const py::dict &options) {
     }
 
     Factory factory(options);
-    Runner::Run(param, factory, circuit, measure);
+    RunCircuit(options, param, factory, circuit, measure);
   } catch (const std::invalid_argument &exp) {
     IO::errorf("%s", exp.what());
     return {};
@@ -461,7 +488,6 @@ struct Releaser<false> {
 class SimulatorHelper {
  public:
   using Simulator = Factory::Simulator;
-  using Runner = Factory::Runner;
   using RunnerParameter = Factory::RunnerParameter;
   using NoisyRunner = Factory::NoisyRunner;
   using NoisyRunnerParameter = Factory::NoisyRunnerParameter;
@@ -592,7 +618,8 @@ class SimulatorHelper {
 
  private:
   SimulatorHelper(const py::dict &options, bool noisy)
-      : factory(Factory(options)),
+      : options_(options),
+        factory(Factory(options)),
         state(StateSpace::Null()),
         scratch(StateSpace::Null()) {
     bool denormals_are_zeros;
@@ -676,7 +703,7 @@ class SimulatorHelper {
       result = NoisyRunner::RunOnce(params, ncircuit, seed, state_space,
                                     simulator, state, stat);
     } else {
-      result = Runner::Run(get_params(), factory, circuit, state);
+      result = RunCircuit(options_, get_params(), factory, circuit, state);
     }
     seed += 1;
     return result;
@@ -704,7 +731,7 @@ class SimulatorHelper {
         circuit.ops.begin() + begin,
         circuit.ops.begin() + end
       );
-      result = Runner::Run(get_params(), factory, subcircuit, state);
+      result = RunCircuit(options_, get_params(), factory, subcircuit, state);
     }
     seed += 1;
     return result;
@@ -761,6 +788,7 @@ class SimulatorHelper {
   Circuit<Factory::Operation> circuit;
   Circuit<Factory::Operation> ncircuit;
 
+  py::dict options_;
   Factory factory;
   State state;
   State scratch;
@@ -905,7 +933,6 @@ std::vector<unsigned> qsim_sample(const py::dict &options) {
   }
 
   using Simulator = Factory::Simulator;
-  using Runner = Factory::Runner;
   using RunnerParameter = Factory::RunnerParameter;
   using StateSpace = Simulator::StateSpace;
   using State = StateSpace::State;
@@ -934,7 +961,7 @@ std::vector<unsigned> qsim_sample(const py::dict &options) {
       ClearFlushToZeroAndDenormalsAreZeros();
     }
 
-    if (!Runner::Run(param, factory, circuit, state, results)) {
+    if (!RunCircuit(options, param, factory, circuit, state, results)) {
       IO::errorf("qsim sampling of the circuit errored out.\n");
       return {};
     }

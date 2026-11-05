@@ -55,6 +55,10 @@ class QSimOptions:
             perform better with it set to 3 or 4.
         cpu_threads: number of threads to use when running on CPU. For best
             performance, this should equal the number of cores on the device.
+        use_gate_batch: whether to use the gate-batch runner for noiseless CPU
+            simulation. Noisy circuits continue to use trajectory simulation.
+        gate_batch_tile_qubits: number of qubits per gate-batch tile. None lets
+            the runner choose automatically. Requires use_gate_batch=True.
         ev_noisy_repetitions: number of repetitions used for estimating
             expectation values of a noisy circuit. Does not affect other
             simulation modes.
@@ -93,6 +97,8 @@ class QSimOptions:
     gpu_cusvex_network_type: int = 0
     verbosity: int = 0
     denormals_are_zeros: bool = False
+    use_gate_batch: bool = False
+    gate_batch_tile_qubits: Optional[int] = None
 
     def as_dict(self):
         """Generates an options dict from this object.
@@ -111,6 +117,8 @@ class QSimOptions:
             "gnwt": self.gpu_cusvex_network_type,
             "v": self.verbosity,
             "z": self.denormals_are_zeros,
+            "gb": self.use_gate_batch,
+            "gbt": self.gate_batch_tile_qubits,
         }
 
 
@@ -180,6 +188,20 @@ class QSimSimulator(
         self._prng = cirq.value.parse_random_state(seed)
         self.qsim_options = QSimOptions().as_dict()
         self.qsim_options.update(qsim_options)
+        if self.qsim_options["gb"] and self.qsim_options["g"]:
+            raise ValueError("Gate-batch execution is only supported on CPU.")
+        tile_qubits = self.qsim_options["gbt"]
+        if tile_qubits is not None:
+            if not self.qsim_options["gb"]:
+                raise ValueError("gate_batch_tile_qubits requires use_gate_batch=True.")
+            if (
+                isinstance(tile_qubits, bool)
+                or not isinstance(tile_qubits, (int, np.integer))
+                or not 1 <= tile_qubits < 64
+            ):
+                raise ValueError(
+                    "gate_batch_tile_qubits must be an integer in [1, 63]."
+                )
         self.noise = cirq.NoiseModel.from_noise_model_like(noise)
 
         # module to use for simulation

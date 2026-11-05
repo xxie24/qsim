@@ -53,4 +53,5 @@ namespace qsim {
   };
 }
 
+#define QSIM_CPU_GATE_BATCH
 #include "../pybind_main.cpp"

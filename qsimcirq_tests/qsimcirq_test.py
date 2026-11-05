@@ -2366,3 +2366,80 @@ def test_cpu_module_selection(monkeypatch, instructions, module_name):
     )
     monkeypatch.setattr(qsimcirq.importlib, "import_module", lambda name: name)
     assert qsimcirq._load_simd_qsim() == f"qsimcirq.qsim_{module_name}"
+
+
+@pytest.mark.parametrize("tile_qubits", [None, 6])
+@pytest.mark.parametrize("cpu_threads", [1, 2])
+def test_gate_batch_simulation(tile_qubits, cpu_threads):
+    qs = cirq.LineQubit.range(8)
+    circuit = cirq.Circuit(
+        cirq.H.on_each(*qs),
+        cirq.Z(qs[7]).controlled_by(qs[0], qs[1], control_values=[0, 1]),
+        cirq.CNOT(qs[6], qs[2]),
+        cirq.rx(0.37)(qs[5]),
+        cirq.SWAP(qs[0], qs[7]),
+    )
+    sim = qsimcirq.QSimSimulator(
+        qsimcirq.QSimOptions(
+            use_gate_batch=True,
+            gate_batch_tile_qubits=tile_qubits,
+            cpu_threads=cpu_threads,
+        )
+    )
+    order = list(reversed(qs))
+    initial_state = np.arange(1, 257, dtype=np.complex64)
+    initial_state /= np.linalg.norm(initial_state)
+    expected = cirq.Simulator().simulate(
+        circuit, qubit_order=order, initial_state=initial_state
+    )
+    actual = sim.simulate(circuit, qubit_order=order, initial_state=initial_state)
+    np.testing.assert_allclose(
+        actual.final_state_vector, expected.final_state_vector, atol=1e-6
+    )
+    bitstrings = [0, 1, 57, 128, 255]
+    np.testing.assert_allclose(
+        sim.compute_amplitudes(circuit, bitstrings, qubit_order=order),
+        cirq.Simulator().compute_amplitudes(circuit, bitstrings, qubit_order=order),
+        atol=1e-6,
+    )
+    observables = [cirq.Z(qs[0]), cirq.X(qs[5]) * cirq.Z(qs[7])]
+    np.testing.assert_allclose(
+        sim.simulate_expectation_values(circuit, observables),
+        cirq.Simulator().simulate_expectation_values(circuit, observables),
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_gate_batch_measurements(terminal):
+    qs = cirq.LineQubit.range(8)
+    circuit = cirq.Circuit(cirq.X(qs[7]), cirq.CNOT(qs[7], qs[0]))
+    if not terminal:
+        circuit.append(cirq.measure(qs[7], qs[0], key="m", invert_mask=(True,)))
+        circuit.append(cirq.X(qs[7]))
+    circuit.append(cirq.measure(*reversed(qs), key="m" if terminal else "final"))
+    sim = qsimcirq.QSimSimulator({"gb": True, "gbt": 6, "t": 2}, seed=123)
+    actual = sim.run(circuit, repetitions=10)
+    expected = cirq.Simulator(seed=123).run(circuit, repetitions=10)
+    for key in expected.records:
+        np.testing.assert_array_equal(actual.records[key], expected.records[key])
+
+
+def test_gate_batch_noise_uses_trajectories():
+    q = cirq.LineQubit(0)
+    circuit = cirq.Circuit(cirq.X(q), cirq.amplitude_damp(1)(q), cirq.measure(q))
+    result = qsimcirq.QSimSimulator({"gb": True}, seed=123).run(circuit, repetitions=10)
+    assert np.all(result.measurements["q(0)"] == 0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"gb": True, "g": True},
+        {"gbt": 6},
+        *({"gb": True, "gbt": value} for value in [0, -1, 64, 2.5, True]),
+    ],
+)
+def test_invalid_gate_batch_options(options):
+    with pytest.raises(ValueError):
+        qsimcirq.QSimSimulator(options)
