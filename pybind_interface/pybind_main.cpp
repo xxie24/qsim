@@ -34,7 +34,8 @@
 #include "../lib/run_qsimh.h"
 
 #ifdef QSIM_CPU_GATE_BATCH
-#include "../lib/run_qsim_gate_batch.h"
+#include "../lib/gate_batch_backend_cpu.h"
+#include "../lib/gate_batch_runner.h"
 #endif
 
 using namespace qsim;
@@ -48,8 +49,8 @@ bool RunCircuit(const py::dict& options,
                 Args&&... args) {
 #ifdef QSIM_CPU_GATE_BATCH
   if (options.contains("gb") && options["gb"].cast<bool>()) {
-    using BatchRunner =
-        QSimGateBatchRunner<IO, MultiQubitGateFuser<IO>, Factory>;
+    using Backend = CpuGateBatchBackend<IO, Factory>;
+    using BatchRunner = GateBatchRunner<IO, MultiQubitGateFuser<IO>, Backend>;
     BatchRunner::Parameter batch_param;
     batch_param.max_fused_size = param.max_fused_size;
     batch_param.verbosity = param.verbosity;
@@ -58,7 +59,7 @@ bool RunCircuit(const py::dict& options,
     if (options.contains("gbt") && !options["gbt"].is_none()) {
       batch_param.tile_qubits = options["gbt"].cast<unsigned>();
     }
-    return BatchRunner::Run(batch_param, factory, std::forward<Args>(args)...);
+    return BatchRunner::Run(batch_param, std::forward<Args>(args)...);
   }
 #endif
   return Factory::Runner::Run(param, factory, std::forward<Args>(args)...);
