@@ -49,7 +49,7 @@ bool RunCircuit(const py::dict& options,
                 Args&&... args) {
 #ifdef QSIM_CPU_GATE_BATCH
   if (options.contains("gb") && options["gb"].cast<bool>()) {
-    using Backend = CpuGateBatchBackend<IO, Factory>;
+    using Backend = CpuGateBatchBackend<IO, Factory::Simulator>;
     using BatchRunner = GateBatchRunner<IO, MultiQubitGateFuser<IO>, Backend>;
     BatchRunner::Parameter batch_param;
     batch_param.max_fused_size = param.max_fused_size;
