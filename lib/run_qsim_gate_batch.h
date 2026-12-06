@@ -194,11 +194,13 @@ class CpuGateBatchBackend {
         active_threads_(
             gate_batch_internal::ClampToPhysicalCores(param.num_threads)),
         min_tile_qubits_(
-            std::min(MinTileQubits(MaxFusedSize(param)), num_qubits)),
+            std::min(MinTileQubits(param.max_fused_size), num_qubits)),
         partition_(
             num_qubits, param.tile_qubits, active_threads_, kDefaultTileQubits),
         state_data_(state.get()),
-        tile_sim_(1) {}
+        tile_sim_(1) {
+    LogThreadClamp(param.num_threads);
+  }
 
   unsigned TileQubits() const { return partition_.tile_qubits; }
 
@@ -250,15 +252,6 @@ class CpuGateBatchBackend {
 
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
-
-  template <typename RunnerParameter>
-  static unsigned MaxFusedSize(const RunnerParameter& param) {
-    if constexpr (gate_batch_internal::HasMaxFusedSize<RunnerParameter>::value) {
-      return param.max_fused_size;
-    } else {
-      return 2;
-    }
-  }
 
   static unsigned MinTileQubits(unsigned max_fused_size) {
     return kLaneQubits + max_fused_size;
@@ -316,6 +309,15 @@ class CpuGateBatchBackend {
     for (int64_t tile = 0; tile < partition_.num_tiles; ++tile) {
       ExecuteGatesOnTile(gates, tile);
     }
+  }
+
+  void LogThreadClamp(unsigned requested_threads) const {
+    if (verbosity_ == 0 || active_threads_ == requested_threads) return;
+    IO::messagef(
+        "gate-batch runner: using %u of %u requested threads, one per physical "
+        "core. Two SMT threads of one core working on different tiles share "
+        "that core's cache and defeat tile locality.\n",
+        active_threads_, requested_threads);
   }
 
   void LogTileSize() const {
