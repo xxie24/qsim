@@ -330,22 +330,25 @@ struct SwapPartition {
     const unsigned max_pairs =
         MaxHLPairs(num_qubits, element_bits, num_threads);
 
-    // Prefer crossing pairs to reuse distant rows. Otherwise transpose
-    // local pairs. Keep high-to-high pairs in O to avoid large column strides.
-    //
-    // Alternative: take the first max_pairs swaps, stopping at the first
-    // pos_a >= kLocalBits. Sorting by lower position makes this a single
-    // prefix with local columns, but local pairs can crowd out crossing
-    // pairs and reduce reuse of distant rows on mixed workloads.
-    const bool prefer_crossing =
-        std::any_of(swaps.begin(), swaps.end(), IsCrossing);
+    // Reserve slots for crossing pairs, then fill unused slots with local
+    // pairs. Taking the lowest positions in each class in input order
+    // keeps column offsets in increasing order.
+    const unsigned crossing_count =
+        std::count_if(swaps.begin(), swaps.end(), IsCrossing);
+    unsigned crossing_slots = std::min(max_pairs, crossing_count);
+    unsigned local_slots = max_pairs - crossing_slots;
 
+    // Alternative: take the first max_pairs swaps, stopping at the first
+    // pos_a >= kLocalBits. This sorted prefix favors nearby columns, but
+    // local pairs can crowd out crossing pairs and reduce distant row reuse.
     SwapPartition partition;
     for (auto pair : swaps) {
-      const bool eligible =
-          prefer_crossing ? IsCrossing(pair) : IsLocal(pair);
-      if (eligible && partition.hl_pairs.size() < max_pairs) {
+      if (IsCrossing(pair) && crossing_slots > 0) {
         partition.hl_pairs.push_back(pair);
+        --crossing_slots;
+      } else if (IsLocal(pair) && local_slots > 0) {
+        partition.hl_pairs.push_back(pair);
+        --local_slots;
       } else {
         partition.outer_swaps.push_back(pair);
       }
