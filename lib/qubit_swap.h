@@ -290,53 +290,66 @@ struct OuterQubits {
   }
 };
 
-// H, O and L bits may be interleaved. Preserve the correspondence
-// between H and L bits even when swap pairs cross.
-struct MatrixLayout {
-  using OffsetPair = OuterQubits::OffsetPair;
+// Split normalized swaps, sorted by lower position, into matrix coordinates
+// (H/L) and swaps between matrices (O).
+struct SwapPartition {
+  std::vector<PositionSwap> hl_pairs;
+  std::vector<PositionSwap> outer_swaps;
 
-  struct SwapPartition {
-    std::vector<PositionSwap> hl_pairs;
-    std::vector<PositionSwap> outer_swaps;
-  };
+  // Positions below bit 11 address amplitudes within a 16 KiB region.
+  static constexpr Position kLocalBits = 11;
 
-  Index floats_per_element = 0;
-  HLQubits hl;
-  OuterQubits outer;
+  static bool IsCrossing(PositionSwap pair) {
+    return pair.pos_a < kLocalBits && pair.pos_b >= kLocalBits;
+  }
 
-  // Prefer L below bit 11 (16 KiB) and H at or above it. Skip matrix
-  // transposes when elements already span >= 16 KiB or when adding another
-  // H/L pair would leave fewer than kMinChunksPerThread * num_threads
-  // matrices.
-  static SwapPartition PartitionSwaps(
-      unsigned num_qubits, Position element_bits, unsigned max_hl_pairs,
-      unsigned num_threads, const std::vector<PositionSwap>& swaps) {
-    constexpr Position kPreferredLBitLimit = 11;
-    auto crosses_limit = [](PositionSwap pair) {
-      return pair.pos_a < kPreferredLBitLimit &&
-             pair.pos_b >= kPreferredLBitLimit;
-    };
-    const bool use_hl = element_bits < kPreferredLBitLimit;
-    const bool has_crossing =
-        use_hl && std::any_of(swaps.begin(), swaps.end(), crosses_limit);
-    unsigned remaining_outer_bits = num_qubits - element_bits;
+  static unsigned MaxHLPairs(
+      unsigned num_qubits, Position element_bits, unsigned num_threads) {
+    // Limit rows to 16 for elements up to 64 B and 8 for larger ones.
+    const unsigned max_pairs = element_bits <= 3 ? 4 : 3;
     const Index min_matrices = kMinChunksPerThread * num_threads;
+
+    // Each H/L pair doubles both dimensions, leaving a quarter as many
+    // matrices to distribute across threads.
+    Index matrices = Pow2(num_qubits - element_bits);
+    unsigned pairs = 0;
+    while (pairs < max_pairs && matrices / 4 >= min_matrices) {
+      matrices /= 4;
+      ++pairs;
+    }
+    return pairs;
+  }
+
+  static SwapPartition Build(
+      unsigned num_qubits, Position element_bits, unsigned num_threads,
+      const std::vector<PositionSwap>& swaps) {
+    const unsigned max_pairs =
+        MaxHLPairs(num_qubits, element_bits, num_threads);
+    const bool prefer_crossing =
+        std::any_of(swaps.begin(), swaps.end(), IsCrossing);
 
     SwapPartition partition;
     for (auto pair : swaps) {
-      const bool enough_matrices =
-          remaining_outer_bits >= 2 &&
-          Pow2(remaining_outer_bits - 2) >= min_matrices;
-      if (use_hl && partition.hl_pairs.size() < max_hl_pairs &&
-          (!has_crossing || crosses_limit(pair)) && enough_matrices) {
+      const bool eligible =
+          prefer_crossing ? IsCrossing(pair) : element_bits < kLocalBits;
+      if (eligible && partition.hl_pairs.size() < max_pairs) {
         partition.hl_pairs.push_back(pair);
-        remaining_outer_bits -= 2;
       } else {
         partition.outer_swaps.push_back(pair);
       }
     }
     return partition;
   }
+};
+
+// H, O and L bits may be interleaved. Preserve the correspondence
+// between H and L bits even when swap pairs cross.
+struct MatrixLayout {
+  using OffsetPair = OuterQubits::OffsetPair;
+
+  Index floats_per_element = 0;
+  HLQubits hl;
+  OuterQubits outer;
 
   static MatrixLayout Build(
       unsigned num_qubits, std::vector<PositionSwap> swaps,
@@ -345,14 +358,10 @@ struct MatrixLayout {
 
     // Every bit below the first swap stays inside the element.
     const Position element_bits = swaps.front().pos_a;
-    const Index floats_per_element = kFloatsPerAmplitude * Pow2(element_bits);
-    // Limit distant rows to 16 for elements up to 64 B and 8 for larger ones.
-    const unsigned max_hl_pairs = floats_per_element <= 16 ? 4 : 3;
-
-    auto [hl_pairs, outer_swaps] = PartitionSwaps(
-        num_qubits, element_bits, max_hl_pairs, num_threads, swaps);
+    auto [hl_pairs, outer_swaps] = SwapPartition::Build(
+        num_qubits, element_bits, num_threads, swaps);
     return MatrixLayout{
-        floats_per_element,
+        kFloatsPerAmplitude * Pow2(element_bits),
         HLQubits::Build(hl_pairs),
         OuterQubits::Build(
             element_bits, num_qubits, hl_pairs, std::move(outer_swaps)),
