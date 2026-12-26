@@ -303,6 +303,10 @@ struct SwapPartition {
     return pair.pos_a < kLocalBits && pair.pos_b >= kLocalBits;
   }
 
+  static bool IsLocal(PositionSwap pair) {
+    return pair.pos_b < kLocalBits;
+  }
+
   static unsigned MaxHLPairs(
       unsigned num_qubits, Position element_bits, unsigned num_threads) {
     // Limit rows to 16 for elements up to 64 B and 8 for larger ones.
@@ -325,13 +329,21 @@ struct SwapPartition {
       const std::vector<PositionSwap>& swaps) {
     const unsigned max_pairs =
         MaxHLPairs(num_qubits, element_bits, num_threads);
+
+    // Prefer crossing pairs to reuse distant rows. Otherwise transpose
+    // local pairs. Keep high-to-high pairs in O to avoid large column strides.
+    //
+    // Alternative: take the first max_pairs swaps, stopping at the first
+    // pos_a >= kLocalBits. Sorting by lower position makes this a single
+    // prefix with local columns, but local pairs can crowd out crossing
+    // pairs and reduce reuse of distant rows on mixed workloads.
     const bool prefer_crossing =
         std::any_of(swaps.begin(), swaps.end(), IsCrossing);
 
     SwapPartition partition;
     for (auto pair : swaps) {
       const bool eligible =
-          prefer_crossing ? IsCrossing(pair) : element_bits < kLocalBits;
+          prefer_crossing ? IsCrossing(pair) : IsLocal(pair);
       if (eligible && partition.hl_pairs.size() < max_pairs) {
         partition.hl_pairs.push_back(pair);
       } else {
