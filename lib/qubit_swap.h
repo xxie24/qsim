@@ -309,12 +309,16 @@ struct SwapPartition {
 
   static unsigned MaxHLPairs(
       unsigned num_qubits, Position element_bits, unsigned num_threads) {
-    // Limit rows to 16 for elements up to 64 B and 8 for larger ones.
+    // Each H/L pair doubles the number of row streams and
+    // quadruples the matrix footprint. Limit the transpose to
+    // 16 rows for elements up to 64 B and 8 rows for larger
+    // elements to reduce cache and TLB pressure. Additional
+    // pairs are handled by the outer matrix permutation.
     const unsigned max_pairs = element_bits <= 3 ? 4 : 3;
     const Index min_matrices = kMinChunksPerThread * num_threads;
 
-    // Each H/L pair doubles both dimensions, leaving a quarter as many
-    // matrices to distribute across threads.
+    // Each H/L pair doubles the row and column counts of each matrix,
+    // leaving one quarter as many matrices to distribute across threads.
     Index matrices = Pow2(num_qubits - element_bits);
     unsigned pairs = 0;
     while (pairs < max_pairs && matrices / 4 >= min_matrices) {
@@ -509,8 +513,10 @@ inline void SwapElements(
 inline void TransposeMatrixPair(Matrix m0, Matrix m1) {
   const Index dim = m0.Dim();
   const Index floats_per_element = m0.FloatsPerElement();
+  const bool self_transpose = m0 == m1;
+
   for (Index row = 0; row < dim; ++row) {
-    const Index first_col = (m0 == m1) ? row + 1 : 0;
+    const Index first_col = self_transpose ? row + 1 : 0;
     for (Index col = first_col; col < dim; ++col) {
       SwapElements(m0(row, col), m1(col, row), floats_per_element);
     }
