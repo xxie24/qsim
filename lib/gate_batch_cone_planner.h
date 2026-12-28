@@ -81,7 +81,8 @@
 //
 //   PlanNextGateBatch
 //     CompactGates         encode pending targets and all touched qubits
-//     CollectMaximalCones propagate histories and prune candidate tiles
+//     CollectFeasibleCones propagate histories and collect tiles that fit
+//     KeepMaximalCones     remove duplicates and subsets
 //     RankCones            score the gates each candidate can run
 //     SelectPackedTile     merge compatible cones and rescore
 //     BuildPlan            emit pending gate indices in execution order
@@ -161,7 +162,8 @@ class ConeGateBatchPlanner {
     if (gates.empty()) return GateBatchPlan(zones_.num_qubits);
 
     const auto constraints = CurrentTileConstraints();
-    const auto maximal_cones = CollectMaximalCones(gates, constraints);
+    auto cones = CollectFeasibleCones(gates, constraints);
+    const auto maximal_cones = KeepMaximalCones(std::move(cones));
     if (maximal_cones.empty()) return GateBatchPlan(zones_.num_qubits);
 
     const auto ranked = RankCones(gates, maximal_cones, constraints);
@@ -241,34 +243,64 @@ class ConeGateBatchPlanner {
     return gates;
   }
 
-  // Propagates each qubit's causal-past target bitmask in one linear pass and
-  // returns unique maximal tiles that fit within `NumRemapSlots()`.
-  static std::vector<QubitMask> CollectMaximalCones(
+  // On one wire, a diagonal gate can pass the diagonal gates since the
+  // last non-diagonal gate. A non-diagonal gate must wait for both histories.
+  struct CausalHistory {
+    QubitMask non_diagonal = 0;
+    QubitMask diagonal = 0;
+
+    QubitMask RequiredTargets(bool is_diagonal) const {
+      return is_diagonal ? non_diagonal : non_diagonal | diagonal;
+    }
+
+    void Record(QubitMask cone, bool is_diagonal) {
+      if (is_diagonal) {
+        diagonal |= cone;
+      } else {
+        // The new cone already includes all earlier diagonal requirements.
+        non_diagonal = cone;
+        diagonal = 0;
+      }
+    }
+  };
+
+  struct CausalCones {
+    std::array<CausalHistory, kMaxBitmaskQubits> history{};
+
+    QubitMask Advance(const CompactGate& gate) {
+      // Read every touched wire before publishing the complete cone to each.
+      QubitMask cone = gate.target_mask;
+      ForEachQubit(gate.all_mask, [&](unsigned q) {
+        cone |= history[q].RequiredTargets(gate.is_diagonal);
+      });
+      ForEachQubit(gate.all_mask, [&](unsigned q) {
+        history[q].Record(cone, gate.is_diagonal);
+      });
+      return cone;
+    }
+  };
+
+  static std::vector<QubitMask> CollectFeasibleCones(
       const std::vector<CompactGate>& gates,
       const TileConstraints& constraints) {
-    std::array<QubitMask, kMaxBitmaskQubits> nd_cone{};
-    std::array<QubitMask, kMaxBitmaskQubits> diag_cone{};
-    std::vector<QubitMask> cones;
-    cones.reserve(128);
+    CausalCones cones;
+    std::vector<QubitMask> candidates;
+    candidates.reserve(128);
 
-    for (const CompactGate& g : gates) {
-      QubitMask cone = g.target_mask;
-      ForEachQubit(g.all_mask, [&](unsigned q) {
-        cone |= nd_cone[q];
-        if (!g.is_diagonal) cone |= diag_cone[q];
-      });
-      ForEachQubit(g.all_mask, [&](unsigned q) {
-        if (g.is_diagonal) {
-          diag_cone[q] |= cone;
-        } else {
-          nd_cone[q] = cone;
-          diag_cone[q] = 0;
-        }
-      });
-      if (constraints.Fits(cone)) cones.push_back(constraints.lanes | cone);
+    for (const auto& gate : gates) {
+      // Even a cone that exceeds capacity constrains later gates.
+      const auto cone = cones.Advance(gate);
+      if (constraints.Fits(cone)) {
+        candidates.push_back(constraints.lanes | cone);
+      }
     }
+    return candidates;
+  }
+
+  static std::vector<QubitMask> KeepMaximalCones(std::vector<QubitMask> cones) {
     if (cones.empty()) return {};
 
+    // Remove duplicates, then visit larger cones before their subsets.
     std::sort(cones.begin(), cones.end());
     cones.erase(std::unique(cones.begin(), cones.end()), cones.end());
     std::sort(cones.begin(), cones.end(), [](QubitMask a, QubitMask b) {
@@ -279,11 +311,11 @@ class ConeGateBatchPlanner {
 
     std::vector<QubitMask> maximal;
     maximal.reserve(cones.size());
-    for (QubitMask c : cones) {
+    for (QubitMask cone : cones) {
       const bool is_subset = std::any_of(
           maximal.begin(), maximal.end(),
-          [c](QubitMask big) { return (c & big) == c; });
-      if (!is_subset) maximal.push_back(c);
+          [cone](QubitMask larger) { return (cone & larger) == cone; });
+      if (!is_subset) maximal.push_back(cone);
     }
     return maximal;
   }
