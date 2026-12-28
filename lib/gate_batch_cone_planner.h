@@ -374,10 +374,21 @@ class ConeGateBatchPlanner {
     return eval;
   }
 
-  static double ScoreTile(const TileEval& eval, unsigned swaps) {
-    const double swap_cost = swaps == 0 ? 0.0 : (0.5 + swaps / 16.0);
-    return eval.num_multi_target * 4.0 + eval.num_gates * 0.25 - swap_cost;
-  }
+  struct TileScoring {
+    static constexpr double kGateWeight = 0.25;
+    static constexpr double kMultiTargetBonus = 4.0;
+    static constexpr double kRemapCost = 0.5;
+    static constexpr double kSwapCost = 1.0 / 16;
+
+    static double Score(const TileEval& eval, unsigned swaps) {
+      const double work = eval.num_gates * kGateWeight +
+                          eval.num_multi_target * kMultiTargetBonus;
+
+      // One remap pass can exchange several pairs of qubits.
+      const double cost = swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
+      return work - cost;
+    }
+  };
 
   static std::vector<RankedCone> RankCones(
       const std::vector<CompactGate>& gates,
@@ -387,7 +398,8 @@ class ConeGateBatchPlanner {
     for (QubitMask mask : cones) {
       const TileEval eval = EvaluateTile(gates, mask);
       if (eval.num_gates == 0) continue;
-      ranked.push_back({ScoreTile(eval, constraints.NumSwaps(mask)), mask});
+      const double score = TileScoring::Score(eval, constraints.NumSwaps(mask));
+      ranked.push_back({score, mask});
     }
     std::sort(ranked.begin(), ranked.end(),
               [](const RankedCone& a, const RankedCone& b) {
@@ -416,8 +428,8 @@ class ConeGateBatchPlanner {
       const double score =
           tile == ranked[i].mask
               ? ranked[i].score
-              : ScoreTile(EvaluateTile(gates, tile),
-                          constraints.NumSwaps(tile));
+              : TileScoring::Score(EvaluateTile(gates, tile),
+                                   constraints.NumSwaps(tile));
       if (score > best_score) {
         best_score = score;
         best_mask = tile;
