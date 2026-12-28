@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Physical qubit zones and lookahead batch planning for GateBatchRunner.
+// Lookahead batch planning for GateBatchRunner.
 
 #ifndef GATE_BATCH_PLANNER_H_
 #define GATE_BATCH_PLANNER_H_
@@ -29,31 +29,6 @@
 namespace qsim {
 
 namespace gate_batch_internal {
-
-// The zone boundaries of the physical bit-position layout, fixed for the whole
-// run:
-//
-// 0           lane_qubits                         tile_qubits       num_qubits
-// | lane zone |            remap zone             | tile index bits |
-struct QubitZones {
-  template <typename Backend>
-  static QubitZones ForBackend(const Backend& backend, unsigned num_qubits) {
-    QubitZones zones;
-    zones.num_qubits = num_qubits;
-    zones.tile_qubits = backend.TileQubits();
-    zones.lane_qubits = backend.LaneQubits();
-    return zones;
-  }
-
-  bool IsSingleTile() const { return tile_qubits == num_qubits; }
-  unsigned NumRemapSlots() const {
-    return tile_qubits > lane_qubits ? tile_qubits - lane_qubits : 0u;
-  }
-
-  unsigned lane_qubits = 0;  // end of the lane zone (start of the remap zone)
-  unsigned tile_qubits = 0;  // end of the remap zone
-  unsigned num_qubits = 0;
-};
 
 template <typename FP>
 class LookaheadGateBatchPlanner {

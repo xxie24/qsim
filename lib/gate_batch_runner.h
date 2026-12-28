@@ -69,7 +69,6 @@
 #include "gate_batch_cone_planner.h"
 #include "gate_batch_mapping.h"
 #include "gate_batch_pending_gates.h"
-#include "gate_batch_planner.h"
 #include "gate_batch_types.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
@@ -116,7 +115,7 @@ struct GreedyQubitPlacement {
 }  // namespace gate_batch_internal
 
 // Derive from these defaults to override either algorithm independently, or
-// pass a planner template (for example LookaheadGateBatchPlanner) directly.
+// pass a custom planner template directly.
 template <typename FP,
           template <typename...> class Planner =
               gate_batch_internal::ConeGateBatchPlanner>

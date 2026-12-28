@@ -12,7 +12,82 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Causal-cone batch planner for GateBatchRunner.
+// Choosing a tile for the next gate batch
+//
+// Which logical qubits must be in the tile to reach a particular gate?
+// Include its targets and the targets of all its pending prerequisites.
+// This set is the gate's backward causal cone, represented as a qubit mask.
+// A control can carry a dependency even when it stays outside the tile.
+//
+// 1. Compute backward cones in a forward pass
+//
+// Suppose q0 occupies a fixed SIMD lane and q1..q4 occupy four remap slots.
+// Omit q0 from the sets below. A through F are two-target iSWAP gates.
+// G is a Hadamard. Read the gates in pending order from A to G.
+//
+//   Gate   Targets    Earlier gates on those wires    Cone
+//     A     1,2                  -                    {1,2}
+//     B     3,4                  -                    {3,4}
+//     C     2,5                  A                    {1,2,5}
+//     D     1,5                  A,C                  {1,2,5}
+//     E     4,6                  B                    {3,4,6}
+//     F     2,3                  C,B                  {1,2,3,4,5}
+//     G     7                    -                    {7}
+//
+//   A --q2--> C --q2--+             G
+//   |         |       |
+//   q1        q5      +--> F
+//   |         |       |
+//   +-------> D       |
+//                     |
+//   B -----------q3---+
+//   |
+//   +--q4---> E
+//
+// C inherits q1 from A through q2. F joins the histories on q2 and q3,
+// so reaching F requires five slots even though F has only two targets.
+// Propagate every gate's history, including cones too large for this batch.
+//
+// Two diagonal gates on the same wire may pass each other. Keep their
+// requirements separate from the last non-diagonal gate's history.
+//
+//   Pending gates      CZ(1,2)     CZ(1,3)     H(1)
+//   Required targets    {1,2}       {1,3}     {1,2,3}
+//
+// The second CZ can run without the first. The Hadamard must wait for both.
+//
+// 2. Choose and pack a tile
+//
+// Remove duplicate cones and those contained in a larger feasible cone.
+// Each remaining cone is maximal and can serve as a starting tile.
+//
+//   Seed        Runnable gates     Free slots
+//   {1,2,5}         A C D              1
+//   {3,4,6}         B E                1
+//   {7}             G                  3
+//
+// Score the work each tile can run, rewarding multi-target gates and
+// charging for qubits that must move into the tile. Starting with the
+// highest-ranked seed, try adding other cones in rank order.
+//
+//   {1,2,5} + {3,4,6}  ->  six slots, skip
+//   {1,2,5} + {7}      ->  four slots, run A C D G
+//
+// Try several seeds and keep the best score seen. In this example B can
+// wait because it shares no wires with A, C, D or G. After the runner
+// retires those gates, the next batch fits B, E and F on {2,3,4,6}.
+//
+// 3. Reading guide
+//
+//   PlanNextGateBatch
+//     CompactGates         encode pending targets and all touched qubits
+//     CollectMaximalCones propagate histories and prune candidate tiles
+//     RankCones            score the gates each candidate can run
+//     SelectPackedTile     merge compatible cones and rescore
+//     BuildPlan            emit pending gate indices in execution order
+//
+// EvaluateTile and BuildPlan share ForEachRunnableGate so the score and
+// the final plan use the same rules for passing deferred gates.
 
 #ifndef GATE_BATCH_CONE_PLANNER_H_
 #define GATE_BATCH_CONE_PLANNER_H_
@@ -25,7 +100,6 @@
 #include <vector>
 
 #include "gate_batch_pending_gates.h"
-#include "gate_batch_planner.h"
 #include "gate_batch_types.h"
 #include "qubit_layout.h"
 
@@ -72,12 +146,6 @@ class ConeGateBatchPlanner {
         max_lookahead_seeds_(max_lookahead_seeds) {}
 
   GateBatchPlan PlanNextGateBatch() const {
-    if (zones_.num_qubits > kMaxBitmaskQubits) {
-      return LookaheadGateBatchPlanner<FP>(
-                 zones_, pending_gates_, layout_, max_lookahead_seeds_)
-          .PlanNextGateBatch();
-    }
-
     const auto gates = CompactGates();
     if (gates.empty()) return GateBatchPlan(zones_.num_qubits);
 
