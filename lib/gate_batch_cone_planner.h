@@ -183,6 +183,10 @@ class ConeGateBatchPlanner {
     QubitMask all_mask;
     bool is_diagonal;
     bool is_multi_target;
+
+    bool TargetsFit(QubitMask tile) const {
+      return (target_mask & ~tile) == 0;
+    }
   };
 
   struct TileConstraints {
@@ -320,24 +324,43 @@ class ConeGateBatchPlanner {
     return maximal;
   }
 
+  // A deferred gate blocks later gates on its targets and controls.
+  // Diagonal gates can pass other deferred diagonal gates.
+  struct BlockedQubits {
+    QubitMask non_diagonal = 0;
+    QubitMask diagonal = 0;
+
+    bool IsBlocked(const CompactGate& gate) const {
+      const QubitMask blocked =
+          gate.is_diagonal ? non_diagonal : (non_diagonal | diagonal);
+      return (gate.all_mask & blocked) != 0;
+    }
+
+    void MarkBlocked(const CompactGate& gate) {
+      if (gate.is_diagonal) {
+        diagonal |= gate.all_mask;
+      } else {
+        non_diagonal |= gate.all_mask;
+      }
+    }
+
+    bool BlocksEntireTile(QubitMask tile) const {
+      return tile != 0 && (non_diagonal & tile) == tile;
+    }
+  };
+
   template <typename Callback>
   static void ForEachRunnableGate(const std::vector<CompactGate>& gates,
-                                  QubitMask tile_mask, Callback&& on_run) {
-    QubitMask diag_blocked = 0;
-    QubitMask nd_blocked = 0;
-    for (const CompactGate& g : gates) {
-      const QubitMask blocked =
-          g.is_diagonal ? nd_blocked : (nd_blocked | diag_blocked);
-      if ((g.all_mask & blocked) == 0 && (g.target_mask & ~tile_mask) == 0) {
-        on_run(g);
+                                  QubitMask tile, Callback&& on_run) {
+    BlockedQubits blocked;
+    for (const auto& gate : gates) {
+      if (gate.TargetsFit(tile) && !blocked.IsBlocked(gate)) {
+        on_run(gate);
         continue;
       }
-      if (g.is_diagonal) {
-        diag_blocked |= g.all_mask;
-      } else {
-        nd_blocked |= g.all_mask;
-        if (tile_mask != 0 && (nd_blocked & tile_mask) == tile_mask) break;
-      }
+
+      blocked.MarkBlocked(gate);
+      if (blocked.BlocksEntireTile(tile)) break;
     }
   }
 
