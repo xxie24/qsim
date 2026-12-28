@@ -106,7 +106,10 @@
 namespace qsim {
 namespace gate_batch_internal {
 
-inline unsigned PopCount(uint64_t mask) {
+// Bit q represents logical qubit q, independent of its physical position.
+using QubitMask = std::uint64_t;
+
+inline unsigned PopCount(QubitMask mask) {
 #if defined(__GNUC__) || defined(__clang__)
   return static_cast<unsigned>(__builtin_popcountll(mask));
 #else
@@ -116,7 +119,7 @@ inline unsigned PopCount(uint64_t mask) {
 #endif
 }
 
-inline unsigned LowestSetBit(uint64_t mask) {
+inline unsigned LowestSetBit(QubitMask mask) {
 #if defined(__GNUC__) || defined(__clang__)
   return static_cast<unsigned>(__builtin_ctzll(mask));
 #else
@@ -127,6 +130,14 @@ inline unsigned LowestSetBit(uint64_t mask) {
   }
   return index;
 #endif
+}
+
+template <typename Callback>
+inline void ForEachQubit(QubitMask mask, Callback&& visit) {
+  while (mask != 0) {
+    visit(LowestSetBit(mask));
+    mask &= mask - 1;
+  }
 }
 
 // Plans one tile batch by computing each pending gate's backward causal cone,
@@ -149,29 +160,49 @@ class ConeGateBatchPlanner {
     const auto gates = CompactGates();
     if (gates.empty()) return GateBatchPlan(zones_.num_qubits);
 
-    const uint64_t lane_mask = PhysicalRangeMask(0, zones_.lane_qubits);
-    const uint64_t in_tile_mask = PhysicalRangeMask(0, zones_.tile_qubits);
-    const auto maximal_cones = CollectMaximalCones(gates, lane_mask);
+    const auto constraints = CurrentTileConstraints();
+    const auto maximal_cones = CollectMaximalCones(gates, constraints);
     if (maximal_cones.empty()) return GateBatchPlan(zones_.num_qubits);
 
-    auto ranked = RankCones(gates, maximal_cones, in_tile_mask);
+    const auto ranked = RankCones(gates, maximal_cones, constraints);
     if (ranked.empty()) return GateBatchPlan(zones_.num_qubits);
 
-    const uint64_t best_mask =
-        SelectPackedTile(gates, ranked, lane_mask, in_tile_mask);
+    const auto best_mask = SelectPackedTile(gates, ranked, constraints);
     return BuildPlan(gates, best_mask);
   }
 
  private:
   static constexpr unsigned kMaxBitmaskQubits =
-      std::numeric_limits<uint64_t>::digits;
+      std::numeric_limits<QubitMask>::digits;
 
   struct CompactGate {
     std::size_t pending_index;
-    uint64_t target_mask;
-    uint64_t all_mask;
+    QubitMask target_mask;
+    QubitMask all_mask;
     bool is_diagonal;
     bool is_multi_target;
+  };
+
+  struct TileConstraints {
+    QubitMask lanes;     // Fixed SIMD qubits occupy no remap slots.
+    QubitMask resident;  // All qubits currently in the tile, including lanes.
+    unsigned remap_slots;
+
+    unsigned RequiredSlots(QubitMask targets) const {
+      return PopCount(targets & ~lanes);
+    }
+
+    bool Fits(QubitMask targets) const {
+      return RequiredSlots(targets) <= remap_slots;
+    }
+
+    bool HasFreeSlots(QubitMask targets) const {
+      return RequiredSlots(targets) < remap_slots;
+    }
+
+    unsigned NumSwaps(QubitMask targets) const {
+      return PopCount(targets & ~resident);
+    }
   };
 
   struct TileEval {
@@ -181,15 +212,18 @@ class ConeGateBatchPlanner {
 
   struct RankedCone {
     double score;
-    uint64_t mask;
+    QubitMask mask;
   };
 
-  uint64_t PhysicalRangeMask(unsigned begin, unsigned end) const {
-    uint64_t mask = 0;
-    for (unsigned p = begin; p < end; ++p) {
-      mask |= uint64_t{1} << layout_.LogicalQubitAt(p);
+  TileConstraints CurrentTileConstraints() const {
+    QubitMask lanes = 0;
+    QubitMask resident = 0;
+    for (unsigned p = 0; p < zones_.tile_qubits; ++p) {
+      const QubitMask bit = QubitMask{1} << layout_.LogicalQubitAt(p);
+      resident |= bit;
+      if (p < zones_.lane_qubits) lanes |= bit;
     }
-    return mask;
+    return {lanes, resident, zones_.NumRemapSlots()};
   }
 
   std::vector<CompactGate> CompactGates() const {
@@ -197,10 +231,10 @@ class ConeGateBatchPlanner {
     gates.reserve(pending_gates_.Size());
     for (const auto* g = pending_gates_.NextPending(); g != nullptr;
          g = pending_gates_.NextPending(g)) {
-      uint64_t tmask = 0;
-      uint64_t amask = 0;
-      for (unsigned q : g->TargetQubits()) tmask |= uint64_t{1} << q;
-      for (unsigned q : g->Qubits()) amask |= uint64_t{1} << q;
+      QubitMask tmask = 0;
+      QubitMask amask = 0;
+      for (unsigned q : g->TargetQubits()) tmask |= QubitMask{1} << q;
+      for (unsigned q : g->Qubits()) amask |= QubitMask{1} << q;
       gates.push_back({g->index, tmask, amask, g->is_diagonal,
                        g->TargetQubits().size() >= 2});
     }
@@ -209,51 +243,46 @@ class ConeGateBatchPlanner {
 
   // Propagates each qubit's causal-past target bitmask in one linear pass and
   // returns unique maximal tiles that fit within `NumRemapSlots()`.
-  std::vector<uint64_t> CollectMaximalCones(
-      const std::vector<CompactGate>& gates, uint64_t lane_mask) const {
-    const unsigned cap = zones_.NumRemapSlots();
-    std::array<uint64_t, kMaxBitmaskQubits> nd_cone{};
-    std::array<uint64_t, kMaxBitmaskQubits> diag_cone{};
-    std::vector<uint64_t> cones;
+  static std::vector<QubitMask> CollectMaximalCones(
+      const std::vector<CompactGate>& gates,
+      const TileConstraints& constraints) {
+    std::array<QubitMask, kMaxBitmaskQubits> nd_cone{};
+    std::array<QubitMask, kMaxBitmaskQubits> diag_cone{};
+    std::vector<QubitMask> cones;
     cones.reserve(128);
 
     for (const CompactGate& g : gates) {
-      uint64_t cone = g.target_mask;
-      for (uint64_t x = g.all_mask; x != 0; x &= x - 1) {
-        const unsigned q = LowestSetBit(x);
+      QubitMask cone = g.target_mask;
+      ForEachQubit(g.all_mask, [&](unsigned q) {
         cone |= nd_cone[q];
         if (!g.is_diagonal) cone |= diag_cone[q];
-      }
-      if (g.is_diagonal) {
-        for (uint64_t x = g.all_mask; x != 0; x &= x - 1) {
-          diag_cone[LowestSetBit(x)] |= cone;
-        }
-      } else {
-        for (uint64_t x = g.all_mask; x != 0; x &= x - 1) {
-          const unsigned q = LowestSetBit(x);
+      });
+      ForEachQubit(g.all_mask, [&](unsigned q) {
+        if (g.is_diagonal) {
+          diag_cone[q] |= cone;
+        } else {
           nd_cone[q] = cone;
           diag_cone[q] = 0;
         }
-      }
-      const uint64_t tile = lane_mask | cone;
-      if (PopCount(tile & ~lane_mask) <= cap) cones.push_back(tile);
+      });
+      if (constraints.Fits(cone)) cones.push_back(constraints.lanes | cone);
     }
     if (cones.empty()) return {};
 
     std::sort(cones.begin(), cones.end());
     cones.erase(std::unique(cones.begin(), cones.end()), cones.end());
-    std::sort(cones.begin(), cones.end(), [](uint64_t a, uint64_t b) {
+    std::sort(cones.begin(), cones.end(), [](QubitMask a, QubitMask b) {
       const unsigned pa = PopCount(a);
       const unsigned pb = PopCount(b);
       return pa != pb ? pa > pb : a < b;
     });
 
-    std::vector<uint64_t> maximal;
+    std::vector<QubitMask> maximal;
     maximal.reserve(cones.size());
-    for (uint64_t c : cones) {
+    for (QubitMask c : cones) {
       const bool is_subset = std::any_of(
           maximal.begin(), maximal.end(),
-          [c](uint64_t big) { return (c & big) == c; });
+          [c](QubitMask big) { return (c & big) == c; });
       if (!is_subset) maximal.push_back(c);
     }
     return maximal;
@@ -261,11 +290,11 @@ class ConeGateBatchPlanner {
 
   template <typename Callback>
   static void ForEachRunnableGate(const std::vector<CompactGate>& gates,
-                                  uint64_t tile_mask, Callback&& on_run) {
-    uint64_t diag_blocked = 0;
-    uint64_t nd_blocked = 0;
+                                  QubitMask tile_mask, Callback&& on_run) {
+    QubitMask diag_blocked = 0;
+    QubitMask nd_blocked = 0;
     for (const CompactGate& g : gates) {
-      const uint64_t blocked =
+      const QubitMask blocked =
           g.is_diagonal ? nd_blocked : (nd_blocked | diag_blocked);
       if ((g.all_mask & blocked) == 0 && (g.target_mask & ~tile_mask) == 0) {
         on_run(g);
@@ -281,7 +310,7 @@ class ConeGateBatchPlanner {
   }
 
   static TileEval EvaluateTile(
-      const std::vector<CompactGate>& gates, uint64_t tile_mask) {
+      const std::vector<CompactGate>& gates, QubitMask tile_mask) {
     TileEval eval;
     ForEachRunnableGate(gates, tile_mask, [&](const CompactGate& g) {
       ++eval.num_gates;
@@ -290,22 +319,20 @@ class ConeGateBatchPlanner {
     return eval;
   }
 
-  static double ScoreTile(
-      const TileEval& eval, uint64_t tile_mask, uint64_t in_tile_mask) {
-    const unsigned swaps = PopCount(tile_mask & ~in_tile_mask);
+  static double ScoreTile(const TileEval& eval, unsigned swaps) {
     const double swap_cost = swaps == 0 ? 0.0 : (0.5 + swaps / 16.0);
     return eval.num_multi_target * 4.0 + eval.num_gates * 0.25 - swap_cost;
   }
 
   static std::vector<RankedCone> RankCones(
       const std::vector<CompactGate>& gates,
-      const std::vector<uint64_t>& cones, uint64_t in_tile_mask) {
+      const std::vector<QubitMask>& cones, const TileConstraints& constraints) {
     std::vector<RankedCone> ranked;
     ranked.reserve(cones.size());
-    for (uint64_t mask : cones) {
+    for (QubitMask mask : cones) {
       const TileEval eval = EvaluateTile(gates, mask);
       if (eval.num_gates == 0) continue;
-      ranked.push_back({ScoreTile(eval, mask, in_tile_mask), mask});
+      ranked.push_back({ScoreTile(eval, constraints.NumSwaps(mask)), mask});
     }
     std::sort(ranked.begin(), ranked.end(),
               [](const RankedCone& a, const RankedCone& b) {
@@ -314,28 +341,28 @@ class ConeGateBatchPlanner {
     return ranked;
   }
 
-  uint64_t SelectPackedTile(
+  QubitMask SelectPackedTile(
       const std::vector<CompactGate>& gates,
-      const std::vector<RankedCone>& ranked, uint64_t lane_mask,
-      uint64_t in_tile_mask) const {
-    const unsigned cap = zones_.NumRemapSlots();
+      const std::vector<RankedCone>& ranked,
+      const TileConstraints& constraints) const {
     const unsigned limit = std::min<unsigned>(
         std::max<unsigned>(1u, max_lookahead_seeds_), ranked.size());
 
-    uint64_t best_mask = ranked[0].mask;
+    QubitMask best_mask = ranked[0].mask;
     double best_score = ranked[0].score;
     for (unsigned i = 0; i < limit; ++i) {
-      uint64_t tile = ranked[i].mask;
-      if (PopCount(tile & ~lane_mask) < cap) {
+      QubitMask tile = ranked[i].mask;
+      if (constraints.HasFreeSlots(tile)) {
         for (const RankedCone& other : ranked) {
-          const uint64_t merged = tile | other.mask;
-          if (PopCount(merged & ~lane_mask) <= cap) tile = merged;
+          const QubitMask merged = tile | other.mask;
+          if (constraints.Fits(merged)) tile = merged;
         }
       }
       const double score =
           tile == ranked[i].mask
               ? ranked[i].score
-              : ScoreTile(EvaluateTile(gates, tile), tile, in_tile_mask);
+              : ScoreTile(EvaluateTile(gates, tile),
+                          constraints.NumSwaps(tile));
       if (score > best_score) {
         best_score = score;
         best_mask = tile;
@@ -345,7 +372,7 @@ class ConeGateBatchPlanner {
   }
 
   GateBatchPlan BuildPlan(
-      const std::vector<CompactGate>& gates, uint64_t tile_mask) const {
+      const std::vector<CompactGate>& gates, QubitMask tile_mask) const {
     GateBatchPlan plan(zones_.num_qubits);
     ForEachRunnableGate(gates, tile_mask, [&](const CompactGate& g) {
       plan.AddGate(g.pending_index,
