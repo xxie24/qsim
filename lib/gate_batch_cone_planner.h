@@ -84,7 +84,8 @@
 //     CollectFeasibleCones propagate histories and collect tiles that fit
 //     KeepMaximalCones     remove duplicates and subsets
 //     RankCones            score the gates each candidate can run
-//     SelectPackedTile     merge compatible cones and rescore
+//     SelectPackedTile     compare packed tiles with the best seed
+//       PackTile           merge compatible cones in rank order
 //     BuildPlan            emit pending gate indices in execution order
 //
 // EvaluateTile and BuildPlan share ForEachRunnableGate so the score and
@@ -216,7 +217,7 @@ class ConeGateBatchPlanner {
     unsigned num_multi_target = 0;
   };
 
-  struct RankedCone {
+  struct ScoredTile {
     double score;
     QubitMask mask;
   };
@@ -390,10 +391,10 @@ class ConeGateBatchPlanner {
     }
   };
 
-  static std::vector<RankedCone> RankCones(
+  static std::vector<ScoredTile> RankCones(
       const std::vector<CompactGate>& gates,
       const std::vector<QubitMask>& cones, const TileConstraints& constraints) {
-    std::vector<RankedCone> ranked;
+    std::vector<ScoredTile> ranked;
     ranked.reserve(cones.size());
     for (QubitMask mask : cones) {
       const TileEval eval = EvaluateTile(gates, mask);
@@ -402,40 +403,45 @@ class ConeGateBatchPlanner {
       ranked.push_back({score, mask});
     }
     std::sort(ranked.begin(), ranked.end(),
-              [](const RankedCone& a, const RankedCone& b) {
+              [](const ScoredTile& a, const ScoredTile& b) {
                 return a.score != b.score ? a.score > b.score : a.mask < b.mask;
               });
     return ranked;
   }
 
+  static QubitMask PackTile(
+      QubitMask seed, const std::vector<ScoredTile>& ranked,
+      const TileConstraints& constraints) {
+    QubitMask tile = seed;
+    if (!constraints.HasFreeSlots(tile)) return tile;
+
+    for (const auto& cone : ranked) {
+      const QubitMask merged = tile | cone.mask;
+      if (constraints.Fits(merged)) tile = merged;
+    }
+    return tile;
+  }
+
   QubitMask SelectPackedTile(
       const std::vector<CompactGate>& gates,
-      const std::vector<RankedCone>& ranked,
+      const std::vector<ScoredTile>& ranked,
       const TileConstraints& constraints) const {
     const unsigned limit = std::min<unsigned>(
         std::max<unsigned>(1u, max_lookahead_seeds_), ranked.size());
 
-    QubitMask best_mask = ranked[0].mask;
-    double best_score = ranked[0].score;
+    // Keep the best unpacked seed in case extra swaps outweigh added work.
+    ScoredTile best = ranked.front();
     for (unsigned i = 0; i < limit; ++i) {
-      QubitMask tile = ranked[i].mask;
-      if (constraints.HasFreeSlots(tile)) {
-        for (const RankedCone& other : ranked) {
-          const QubitMask merged = tile | other.mask;
-          if (constraints.Fits(merged)) tile = merged;
-        }
-      }
+      const auto& seed = ranked[i];
+      const auto tile = PackTile(seed.mask, ranked, constraints);
       const double score =
-          tile == ranked[i].mask
-              ? ranked[i].score
+          tile == seed.mask
+              ? seed.score
               : TileScoring::Score(EvaluateTile(gates, tile),
                                    constraints.NumSwaps(tile));
-      if (score > best_score) {
-        best_score = score;
-        best_mask = tile;
-      }
+      if (score > best.score) best = {score, tile};
     }
-    return best_mask;
+    return best.mask;
   }
 
   GateBatchPlan BuildPlan(
