@@ -25,6 +25,50 @@
 namespace qsim {
 namespace gate_batch_internal {
 
+// Bit q represents logical qubit q, independent of its physical position.
+using QubitMask = std::uint64_t;
+
+inline QubitMask MakeQubitMask(const Qubits& qubits) {
+  QubitMask mask = 0;
+  for (unsigned q : qubits) mask |= QubitMask{1} << q;
+  return mask;
+}
+
+inline bool Contains(QubitMask mask, unsigned q) {
+  return (mask & (QubitMask{1} << q)) != 0;
+}
+
+inline unsigned PopCount(QubitMask mask) {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_popcountll(mask));
+#else
+  unsigned count = 0;
+  for (; mask != 0; mask &= mask - 1) ++count;
+  return count;
+#endif
+}
+
+inline unsigned LowestSetBit(QubitMask mask) {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_ctzll(mask));
+#else
+  unsigned index = 0;
+  while ((mask & 1ULL) == 0) {
+    mask >>= 1;
+    ++index;
+  }
+  return index;
+#endif
+}
+
+template <typename Callback>
+inline void ForEachQubit(QubitMask mask, Callback&& visit) {
+  while (mask != 0) {
+    visit(LowestSetBit(mask));
+    mask &= mask - 1;
+  }
+}
+
 // The zone boundaries of the physical bit-position layout, fixed for the whole
 // run:
 //
@@ -53,11 +97,9 @@ struct QubitZones {
 // A batch of gates from the pending list, in execution order.
 class GateBatchPlan {
  public:
-  explicit GateBatchPlan(unsigned num_qubits) : target_qubit_mask_(num_qubits) {}
-
-  void AddGate(std::size_t pending_index, const Qubits& targets) {
+  void AddGate(std::size_t pending_index, QubitMask targets) {
     pending_gate_indices_.push_back(pending_index);
-    for (unsigned q : targets) target_qubit_mask_[q] = 1;
+    target_mask_ |= targets;
   }
 
   std::size_t NumGates() const { return pending_gate_indices_.size(); }
@@ -67,11 +109,11 @@ class GateBatchPlan {
   }
 
   // Indexed by logical qubit. Each marked target must fit in the tile.
-  const std::vector<char>& TargetQubitMask() const { return target_qubit_mask_; }
+  QubitMask TargetMask() const { return target_mask_; }
 
  private:
   std::vector<std::size_t> pending_gate_indices_;
-  std::vector<char> target_qubit_mask_;
+  QubitMask target_mask_ = 0;
 };
 
 // Gate in physical qubit order, ready for the backend to apply to a tile.

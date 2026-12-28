@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch_types.h"
 #include "operation_base.h"
 
 namespace qsim {
@@ -81,27 +82,28 @@ inline const char* CircuitErrorMessage(CircuitError error) {
 template <typename FP>
 struct PendingGate {
   PendingGate(const Gate<FP>& raw_gate, std::size_t index)
-      : gate(&raw_gate), index(index), is_diagonal(IsDiagonalGate(raw_gate)) {}
+      : gate(&raw_gate),
+        index(index),
+        target_mask(MakeQubitMask(raw_gate.qubits)),
+        all_mask(target_mask),
+        is_diagonal(IsDiagonalGate(raw_gate)) {}
 
   PendingGate(const ControlledGate<FP>& controlled, std::size_t index)
       : PendingGate(static_cast<const Gate<FP>&>(controlled), index) {
     controlled_gate = &controlled;
-    all_qubits = controlled.qubits;
-    all_qubits.insert(all_qubits.end(), controlled.controlled_by.begin(),
-                      controlled.controlled_by.end());
+    all_mask |= MakeQubitMask(controlled.controlled_by);
   }
 
-  // Targets need tile slots; controls only constrain execution and ordering.
   const qsim::Qubits& TargetQubits() const { return gate->qubits; }
-  const qsim::Qubits& Qubits() const {
-    return controlled_gate == nullptr ? TargetQubits() : all_qubits;
-  }
+  bool IsMultiTarget() const { return PopCount(target_mask) >= 2; }
+  bool TargetsFit(QubitMask tile) const { return (target_mask & ~tile) == 0; }
 
   const Gate<FP>* gate;
-  std::size_t index;
-  bool is_diagonal;
   const ControlledGate<FP>* controlled_gate = nullptr;
-  qsim::Qubits all_qubits;
+  std::size_t index;
+  QubitMask target_mask;  // Targets must fit in the tile.
+  QubitMask all_mask;     // Targets and controls constrain gate ordering.
+  bool is_diagonal;
 
  private:
   // Whether the gate's matrix is diagonal. Two diagonal gates give the same

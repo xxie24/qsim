@@ -91,22 +91,21 @@ struct HasMaxFusedSize<
 // supplies a zone with enough slots. Prefer the highest available slots.
 struct GreedyQubitPlacement {
   static std::vector<PositionSwap> PlanSwaps(
-      const QubitLayout& layout, const std::vector<char>& wanted,
+      const QubitLayout& layout, QubitMask wanted,
       unsigned zone_begin, unsigned zone_end) {
     std::vector<PositionSwap> swaps;
     auto evict_position = zone_end;
 
-    for (unsigned q = 0; q < wanted.size(); ++q) {
-      if (!wanted[q]) continue;
+    ForEachQubit(wanted, [&](unsigned q) {
       const auto position = layout.PhysicalPositionOf(q);
-      if (position < zone_end) continue;
+      if (position < zone_end) return;
 
       do {
         assert(evict_position > zone_begin);
         --evict_position;
-      } while (wanted[layout.LogicalQubitAt(evict_position)]);
+      } while (Contains(wanted, layout.LogicalQubitAt(evict_position)));
       swaps.push_back({evict_position, position});
-    }
+    });
 
     return swaps;
   }
@@ -488,7 +487,7 @@ class GateBatchRunner {
     }
 
     MoveQubitsIntoZone(
-        plan.TargetQubitMask(), zones_.lane_qubits, zones_.tile_qubits);
+        plan.TargetMask(), zones_.lane_qubits, zones_.tile_qubits);
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
@@ -520,7 +519,8 @@ class GateBatchRunner {
   }
 
   void MoveQubitsIntoZone(
-      const std::vector<char>& wanted, unsigned zone_begin, unsigned zone_end) {
+      gate_batch_internal::QubitMask wanted, unsigned zone_begin,
+      unsigned zone_end) {
     const auto swaps =
         QubitPlacement::PlanSwaps(layout_, wanted, zone_begin, zone_end);
     for (const auto& swap : swaps) {
@@ -557,8 +557,11 @@ class GateBatchRunner {
     for (std::size_t idx : plan.PendingGateIndices()) {
       const auto& gate = pending_gates[idx];
       unsigned time = 0;
-      for (unsigned q : gate.Qubits()) time = std::max(time, next_time[q]);
-      for (unsigned q : gate.Qubits()) next_time[q] = time + 1;
+      gate_batch_internal::ForEachQubit(gate.all_mask, [&](unsigned q) {
+        time = std::max(time, next_time[q]);
+      });
+      gate_batch_internal::ForEachQubit(
+          gate.all_mask, [&](unsigned q) { next_time[q] = time + 1; });
       batch_gates.push_back(MakeMappedGate(gate, layout_, time));
     }
     std::stable_sort(batch_gates.begin(), batch_gates.end(),

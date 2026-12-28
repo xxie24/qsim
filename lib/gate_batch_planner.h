@@ -53,7 +53,7 @@ class LookaheadGateBatchPlanner {
   // gate's seed is plain greedy, since the walk admits that gate first anyway;
   // it does not count against the lookahead budget.
   GateBatchPlan PlanNextGateBatch() const {
-    GateBatchPlan best_plan(zones_.num_qubits);
+    GateBatchPlan best_plan;
     double best_score = 0;
     unsigned seeds_used = 0;  // `<=` below: the first, greedy seed is free
     for (const auto* gate = pending_gates_.NextPending();
@@ -108,18 +108,19 @@ class LookaheadGateBatchPlanner {
     bool CanRunAhead(const PendingGate<FP>& gate) const {
       const auto max_allowed =
           gate.is_diagonal ? State::kDiagonalOnly : State::kNone;
-      for (unsigned q : gate.Qubits()) {
-        if (qubit_state_[q] > max_allowed) return false;
-      }
-      return true;
+      bool allowed = true;
+      ForEachQubit(gate.all_mask, [&](unsigned q) {
+        if (qubit_state_[q] > max_allowed) allowed = false;
+      });
+      return allowed;
     }
 
     void Add(const PendingGate<FP>& gate) {
       const auto state =
           gate.is_diagonal ? State::kDiagonalOnly : State::kNonDiagonal;
-      for (unsigned q : gate.Qubits()) {
+      ForEachQubit(gate.all_mask, [&](unsigned q) {
         qubit_state_[q] = std::max(qubit_state_[q], state);
-      }
+      });
     }
 
    private:
@@ -129,14 +130,14 @@ class LookaheadGateBatchPlanner {
   };
 
   GateBatchPlan BuildCandidatePlan(RemapSlotSet& slots) const {
-    GateBatchPlan plan(zones_.num_qubits);
+    GateBatchPlan plan;
     DeferredGates deferred(zones_.num_qubits);
 
     for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
          gate = pending_gates_.NextPending(gate)) {
       if (deferred.CanRunAhead(*gate) &&
           TryAdmitQubits(gate->TargetQubits(), slots)) {
-        plan.AddGate(gate->index, gate->TargetQubits());
+        plan.AddGate(gate->index, gate->target_mask);
       } else {
         deferred.Add(*gate);
       }
@@ -176,12 +177,9 @@ class LookaheadGateBatchPlanner {
 
   unsigned CountSwapsNeeded(const GateBatchPlan& plan) const {
     unsigned count = 0;
-    for (unsigned q = 0; q < zones_.num_qubits; ++q) {
-      if (plan.TargetQubitMask()[q] &&
-          layout_.PhysicalPositionOf(q) >= zones_.tile_qubits) {
-        ++count;
-      }
-    }
+    ForEachQubit(plan.TargetMask(), [&](unsigned q) {
+      if (layout_.PhysicalPositionOf(q) >= zones_.tile_qubits) ++count;
+    });
     return count;
   }
 
