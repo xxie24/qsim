@@ -89,8 +89,8 @@
 //
 // Only the winning tile needs an ordered scan to build the plan.
 
-#ifndef GATE_BATCH_CONE_PLANNER_H_
-#define GATE_BATCH_CONE_PLANNER_H_
+#ifndef GATE_BATCH_PLANNER_H_
+#define GATE_BATCH_PLANNER_H_
 
 #include <algorithm>
 #include <array>
@@ -111,11 +111,11 @@ namespace gate_batch_internal {
 // keeping maximal cones that fit the remap slots, packing remaining free slots
 // with compatible cones, and selecting the highest-scoring tile.
 template <typename FP>
-class ConeGateBatchPlanner {
+class GateBatchPlanner {
  public:
   using PendingGateList = gate_batch_internal::PendingGateList<FP>;
 
-  ConeGateBatchPlanner(
+  GateBatchPlanner(
       const QubitZones& zones, const PendingGateList& pending_gates,
       const QubitLayout& layout, unsigned max_lookahead_seeds)
       : constraints_(zones, layout),
@@ -200,11 +200,13 @@ class ConeGateBatchPlanner {
     std::array<CausalHistory, kMaxBitmaskQubits> history{};
 
     QubitMask Advance(const PendingGate& gate) {
-      // Read every touched wire before publishing the complete cone to each.
+      // Gather dependencies from every wire touched by the gate.
       QubitMask cone = gate.target_mask;
       ForEachQubit(gate.all_mask, [&](unsigned q) {
         cone |= history[q].RequiredTargets(gate.is_diagonal);
       });
+      // Each wire inherits the complete cone, including dependencies
+      // gathered from the other wires.
       ForEachQubit(gate.all_mask, [&](unsigned q) {
         history[q].Record(cone, gate.is_diagonal);
       });
@@ -378,4 +380,4 @@ class ConeGateBatchPlanner {
 }  // namespace gate_batch_internal
 }  // namespace qsim
 
-#endif  // GATE_BATCH_CONE_PLANNER_H_
+#endif  // GATE_BATCH_PLANNER_H_

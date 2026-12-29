@@ -66,7 +66,7 @@
 #include <vector>
 
 #include "gate.h"
-#include "gate_batch_cone_planner.h"
+#include "gate_batch_planner.h"
 #include "gate_batch_mapping.h"
 #include "gate_batch_pending_gates.h"
 #include "gate_batch_types.h"
@@ -117,7 +117,7 @@ struct GreedyQubitPlacement {
 // pass a custom planner template directly.
 template <typename FP,
           template <typename...> class Planner =
-              gate_batch_internal::ConeGateBatchPlanner>
+              gate_batch_internal::GateBatchPlanner>
 struct DefaultGateBatchAlgorithms {
   using GateBatchPlanner = Planner<FP>;
   using QubitPlacement = gate_batch_internal::GreedyQubitPlacement;
