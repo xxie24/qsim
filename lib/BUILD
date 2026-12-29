@@ -567,12 +567,11 @@ cc_library(
 cc_library(
     name = "run_qsim_gate_batch",
     hdrs = [
+        "gate_batch.h",
         "gate_batch_backend_cpu.h",
         "gate_batch_planner.h",
         "gate_batch_mapping.h",
-        "gate_batch_pending_gates.h",
         "gate_batch_runner.h",
-        "gate_batch_types.h",
         "qubit_layout.h",
         "qubit_swap.h",
     ],

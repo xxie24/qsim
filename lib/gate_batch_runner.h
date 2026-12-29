@@ -66,10 +66,9 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch.h"
 #include "gate_batch_planner.h"
 #include "gate_batch_mapping.h"
-#include "gate_batch_pending_gates.h"
-#include "gate_batch_types.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 #include "util.h"

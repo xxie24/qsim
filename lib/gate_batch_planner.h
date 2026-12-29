@@ -100,8 +100,7 @@
 #include <utility>
 #include <vector>
 
-#include "gate_batch_pending_gates.h"
-#include "gate_batch_types.h"
+#include "gate_batch.h"
 #include "qubit_layout.h"
 
 namespace qsim {

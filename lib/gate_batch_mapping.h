@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "gate.h"
-#include "gate_batch_pending_gates.h"
+#include "gate_batch.h"
 #include "matrix.h"
 #include "qubit_layout.h"
 

@@ -12,25 +12,117 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Circuit validation, pending gates, and measurement boundaries for GateBatchRunner.
+// Shared gate batch types, circuit validation and pending gate traversal.
 
-#ifndef GATE_BATCH_PENDING_GATES_H_
-#define GATE_BATCH_PENDING_GATES_H_
+#ifndef GATE_BATCH_H_
+#define GATE_BATCH_H_
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <variant>
 #include <vector>
 
 #include "gate.h"
-#include "gate_batch_types.h"
+#include "matrix.h"
 #include "operation_base.h"
 
 namespace qsim {
 
 namespace gate_batch_internal {
+
+// Bit q represents logical qubit q, independent of its physical position.
+using QubitMask = std::uint64_t;
+
+inline QubitMask MakeQubitMask(const Qubits& qubits) {
+  QubitMask mask = 0;
+  for (unsigned q : qubits) mask |= QubitMask{1} << q;
+  return mask;
+}
+
+inline bool Contains(QubitMask mask, unsigned q) {
+  return (mask & (QubitMask{1} << q)) != 0;
+}
+
+inline unsigned PopCount(QubitMask mask) {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_popcountll(mask));
+#else
+  unsigned count = 0;
+  for (; mask != 0; mask &= mask - 1) ++count;
+  return count;
+#endif
+}
+
+inline unsigned LowestSetBit(QubitMask mask) {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_ctzll(mask));
+#else
+  unsigned index = 0;
+  while ((mask & 1ULL) == 0) {
+    mask >>= 1;
+    ++index;
+  }
+  return index;
+#endif
+}
+
+template <typename Callback>
+inline void ForEachQubit(QubitMask mask, Callback&& visit) {
+  while (mask != 0) {
+    visit(LowestSetBit(mask));
+    mask &= mask - 1;
+  }
+}
+
+// The zone boundaries of the physical bit-position layout, fixed for the whole
+// run:
+//
+// 0           lane_qubits                         tile_qubits       num_qubits
+// | lane zone |            remap zone             | tile index bits |
+struct QubitZones {
+  template <typename Backend>
+  static QubitZones ForBackend(const Backend& backend, unsigned num_qubits) {
+    QubitZones zones;
+    zones.num_qubits = num_qubits;
+    zones.tile_qubits = backend.TileQubits();
+    zones.lane_qubits = backend.LaneQubits();
+    return zones;
+  }
+
+  bool IsSingleTile() const { return tile_qubits == num_qubits; }
+  unsigned NumRemapSlots() const {
+    return tile_qubits > lane_qubits ? tile_qubits - lane_qubits : 0u;
+  }
+
+  unsigned lane_qubits = 0;  // end of the lane zone (start of the remap zone)
+  unsigned tile_qubits = 0;  // end of the remap zone
+  unsigned num_qubits = 0;
+};
+
+// A batch of gates from the pending list, in execution order.
+struct GateBatchPlan {
+  std::vector<std::size_t> gate_indices;
+  QubitMask target_mask = 0;  // Union of the gates' logical targets.
+
+  void AddGate(std::size_t index, QubitMask targets) {
+    gate_indices.push_back(index);
+    target_mask |= targets;
+  }
+};
+
+// Gate in physical qubit order, ready for the backend to apply to a tile.
+template <typename FP>
+struct ExecutableGate {
+  Qubits qubits;
+  Matrix<FP> matrix;
+  Qubits controls;                 // physical positions inside the tile
+  uint64_t control_values = 0;     // bit i belongs to controls[i]
+  uint64_t tile_control_mask = 0;  // positions relative to the tile index
+  uint64_t tile_control_values = 0;
+};
 
 // Result of circuit validation in PendingGateList::FromCircuit.
 enum class CircuitError {
@@ -133,84 +225,6 @@ struct MeasurementBoundary {
   Measurement measurement;
 };
 
-// True if sorted contains any item in [low, high].
-inline bool HasItemInRange(
-    const std::vector<unsigned>& sorted, unsigned low, unsigned high) {
-  const auto it = std::lower_bound(sorted.begin(), sorted.end(), low);
-  return it != sorted.end() && *it <= high;
-}
-
-inline CircuitError RecordQubitTimeSteps(
-    const Qubits& qubits, unsigned time_step,
-    std::vector<std::optional<unsigned>>& last_time_steps) {
-  for (unsigned q : qubits) {
-    if (q >= last_time_steps.size()) return CircuitError::kQubitOutOfRange;
-    if (last_time_steps[q] && time_step <= *last_time_steps[q]) {
-      return CircuitError::kQubitTimeOrder;
-    }
-    last_time_steps[q] = time_step;
-  }
-  return CircuitError::kOk;
-}
-
-template <typename FP, typename Operation>
-CircuitError RecordOpQubitTimeSteps(
-    const Operation& operation, unsigned time_step,
-    std::vector<std::optional<unsigned>>& last_time_steps) {
-  const auto error =
-      RecordQubitTimeSteps(OpQubits(operation), time_step, last_time_steps);
-  if (error != CircuitError::kOk) return error;
-  if (const auto* controlled =
-          OpGetAlternative<ControlledGate<FP>>(operation)) {
-    return RecordQubitTimeSteps(
-        controlled->controlled_by, time_step, last_time_steps);
-  }
-  return CircuitError::kOk;
-}
-
-template <typename FP, typename Circuit>
-CircuitError ValidateCircuitTimeSteps(
-    const Circuit& circuit,
-    const std::vector<unsigned>& times_to_measure_at = {}) {
-  // Caller-supplied callback timesteps must be non-decreasing for binary
-  // search and forward execution.
-  if (!std::is_sorted(times_to_measure_at.begin(), times_to_measure_at.end())) {
-    return CircuitError::kUnsortedMeasureTimes;
-  }
-  std::vector<std::optional<unsigned>> last_time_steps(circuit.num_qubits);
-  unsigned max_time_step = 0;
-  unsigned last_measurement_time = 0;
-
-  for (const auto& operation : circuit.ops) {
-    const auto time_step = OpTime(operation);
-    // Each qubit's operations must be in bounds, distinct within the op, and
-    // strictly increasing in time (including control qubits).
-    const auto error =
-        RecordOpQubitTimeSteps<FP>(operation, time_step, last_time_steps);
-    if (error != CircuitError::kOk) return error;
-
-    // Disjoint qubits may step backward in time, except across a prior
-    // measurement or a times_to_measure_at callback window.
-    if (time_step < last_measurement_time) {
-      return CircuitError::kCrossesMeasurement;
-    }
-    if (time_step < max_time_step &&
-        HasItemInRange(times_to_measure_at, time_step, max_time_step)) {
-      return CircuitError::kCrossesMeasureTime;
-    }
-    // Measurements must be non-empty and cannot precede any earlier op.
-    if (const auto* measurement = OpGetAlternative<Measurement>(operation)) {
-      if (measurement->qubits.empty()) return CircuitError::kEmptyMeasurement;
-      if (time_step < max_time_step) {
-        return CircuitError::kMeasurementTimeOrder;
-      }
-      last_measurement_time = time_step;
-    }
-    max_time_step = std::max(max_time_step, time_step);
-  }
-  return CircuitError::kOk;
-}
-
 // The circuit's gates in timestep order, each marked applied once it has run.
 // The list never changes after FromCircuit. All gate pointers refer to the
 // caller's circuit, which must outlive this list.
@@ -233,7 +247,7 @@ class PendingGateList {
       unsigned max_controlled_gate_qubits,
       const std::vector<unsigned>& times_to_measure_at = {}) {
     const auto error =
-        ValidateCircuitTimeSteps<FP>(circuit, times_to_measure_at);
+        ValidateCircuitTimeSteps(circuit, times_to_measure_at);
     if (error != CircuitError::kOk) return error;
 
     PendingGateList list;
@@ -290,6 +304,84 @@ class PendingGateList {
   }
 
  private:
+  // True if sorted contains any item in [low, high].
+  static bool HasItemInRange(
+      const std::vector<unsigned>& sorted, unsigned low, unsigned high) {
+    const auto it = std::lower_bound(sorted.begin(), sorted.end(), low);
+    return it != sorted.end() && *it <= high;
+  }
+
+  static CircuitError RecordQubitTimeSteps(
+      const Qubits& qubits, unsigned time_step,
+      std::vector<std::optional<unsigned>>& last_time_steps) {
+    for (unsigned q : qubits) {
+      if (q >= last_time_steps.size()) return CircuitError::kQubitOutOfRange;
+      if (last_time_steps[q] && time_step <= *last_time_steps[q]) {
+        return CircuitError::kQubitTimeOrder;
+      }
+      last_time_steps[q] = time_step;
+    }
+    return CircuitError::kOk;
+  }
+
+  template <typename Operation>
+  static CircuitError RecordOpQubitTimeSteps(
+      const Operation& operation, unsigned time_step,
+      std::vector<std::optional<unsigned>>& last_time_steps) {
+    const auto error =
+        RecordQubitTimeSteps(OpQubits(operation), time_step, last_time_steps);
+    if (error != CircuitError::kOk) return error;
+    if (const auto* controlled =
+            OpGetAlternative<ControlledGate<FP>>(operation)) {
+      return RecordQubitTimeSteps(
+          controlled->controlled_by, time_step, last_time_steps);
+    }
+    return CircuitError::kOk;
+  }
+
+  template <typename Circuit>
+  static CircuitError ValidateCircuitTimeSteps(
+      const Circuit& circuit,
+      const std::vector<unsigned>& times_to_measure_at = {}) {
+    // Caller-supplied callback timesteps must be non-decreasing for binary
+    // search and forward execution.
+    if (!std::is_sorted(times_to_measure_at.begin(), times_to_measure_at.end())) {
+      return CircuitError::kUnsortedMeasureTimes;
+    }
+    std::vector<std::optional<unsigned>> last_time_steps(circuit.num_qubits);
+    unsigned max_time_step = 0;
+    unsigned last_measurement_time = 0;
+
+    for (const auto& operation : circuit.ops) {
+      const auto time_step = OpTime(operation);
+      // Each qubit's operations must be in bounds, distinct within the op, and
+      // strictly increasing in time (including control qubits).
+      const auto error =
+          RecordOpQubitTimeSteps(operation, time_step, last_time_steps);
+      if (error != CircuitError::kOk) return error;
+
+      // Disjoint qubits may step backward in time, except across a prior
+      // measurement or a times_to_measure_at callback window.
+      if (time_step < last_measurement_time) {
+        return CircuitError::kCrossesMeasurement;
+      }
+      if (time_step < max_time_step &&
+          HasItemInRange(times_to_measure_at, time_step, max_time_step)) {
+        return CircuitError::kCrossesMeasureTime;
+      }
+      // Measurements must be non-empty and cannot precede any earlier op.
+      if (const auto* measurement = OpGetAlternative<Measurement>(operation)) {
+        if (measurement->qubits.empty()) return CircuitError::kEmptyMeasurement;
+        if (time_step < max_time_step) {
+          return CircuitError::kMeasurementTimeOrder;
+        }
+        last_measurement_time = time_step;
+      }
+      max_time_step = std::max(max_time_step, time_step);
+    }
+    return CircuitError::kOk;
+  }
+
   template <typename Operation>
   CircuitError AddOp(
       const Operation& operation, unsigned max_gate_qubits,
@@ -360,4 +452,4 @@ class PendingGateList {
 
 }  // namespace qsim
 
-#endif  // GATE_BATCH_PENDING_GATES_H_
+#endif  // GATE_BATCH_H_
