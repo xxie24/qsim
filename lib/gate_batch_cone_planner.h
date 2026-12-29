@@ -156,11 +156,6 @@ class ConeGateBatchPlanner {
     }
   };
 
-  struct TileEval {
-    unsigned num_gates = 0;
-    unsigned num_multi_target = 0;
-  };
-
   struct ScoredTile {
     double score;
     QubitMask mask;
@@ -285,33 +280,27 @@ class ConeGateBatchPlanner {
     }
   };
 
-  static TileEval EvaluateTile(const FeasibleCones& cones, QubitMask tile) {
+  static constexpr double kGateWeight = 0.25;
+  static constexpr double kMultiTargetBonus = 4.0;
+  static constexpr double kRemapCost = 0.5;
+  static constexpr double kSwapCost = 1.0 / 16;
+
+  static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
+                          QubitMask resident) {
     // A gate runs iff the tile covers its targets and all prerequisites.
     const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
     const auto& single = cones.single_target;
     const auto& multi = cones.multi_target;
     const unsigned one = std::count_if(single.begin(), single.end(), fits);
     const unsigned many = std::count_if(multi.begin(), multi.end(), fits);
-    return {one + many, many};
+
+    const double work = (one + many) * kGateWeight + many * kMultiTargetBonus;
+
+    // One remap pass can exchange several pairs of qubits.
+    const unsigned swaps = PopCount(tile & ~resident);
+    const double cost = swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
+    return work - cost;
   }
-
-  struct TileScoring {
-    static constexpr double kGateWeight = 0.25;
-    static constexpr double kMultiTargetBonus = 4.0;
-    static constexpr double kRemapCost = 0.5;
-    static constexpr double kSwapCost = 1.0 / 16;
-
-    static double Score(const TileEval& eval, QubitMask targets,
-                        QubitMask resident) {
-      const double work = eval.num_gates * kGateWeight +
-                          eval.num_multi_target * kMultiTargetBonus;
-
-      // One remap pass can exchange several pairs of qubits.
-      const unsigned swaps = PopCount(targets & ~resident);
-      const double cost = swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
-      return work - cost;
-    }
-  };
 
   std::vector<ScoredTile> RankCones(
       const FeasibleCones& cones, const std::vector<QubitMask>& maximal,
@@ -319,9 +308,7 @@ class ConeGateBatchPlanner {
     std::vector<ScoredTile> ranked;
     ranked.reserve(maximal.size());
     for (QubitMask mask : maximal) {
-      const TileEval eval = EvaluateTile(cones, mask);
-      const double score = TileScoring::Score(eval, mask, resident);
-      ranked.push_back({score, mask});
+      ranked.push_back({ScoreTile(cones, mask, resident), mask});
     }
     std::sort(ranked.begin(), ranked.end(),
               [](const ScoredTile& a, const ScoredTile& b) {
@@ -358,8 +345,7 @@ class ConeGateBatchPlanner {
       // The best unpacked seed already beats or ties every unchanged seed.
       if (packed == seed) continue;
 
-      const auto eval = EvaluateTile(cones, packed);
-      const double score = TileScoring::Score(eval, packed, resident);
+      const double score = ScoreTile(cones, packed, resident);
       if (score > best.score) best = {score, packed};
     }
     return BuildPlan(best.mask);
