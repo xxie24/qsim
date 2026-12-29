@@ -206,16 +206,17 @@ class GateBatchPlanner {
     }
   };
 
-  // One mask per feasible gate, including duplicates. Keep the two target
-  // widths separate so scoring can count both without revisiting the gates.
+  // Keep one mask per gate, including duplicates. Only multi-target gates
+  // earn the scoring bonus. Global phases have zero targets.
   struct FeasibleCones {
-    std::vector<QubitMask> single_target;
+    std::vector<QubitMask> zero_or_one_target;
     std::vector<QubitMask> multi_target;
 
     std::vector<QubitMask> Candidates() const {
       std::vector<QubitMask> masks;
-      masks.reserve(single_target.size() + multi_target.size());
-      masks.insert(masks.end(), single_target.begin(), single_target.end());
+      masks.reserve(zero_or_one_target.size() + multi_target.size());
+      masks.insert(
+          masks.end(), zero_or_one_target.begin(), zero_or_one_target.end());
       masks.insert(masks.end(), multi_target.begin(), multi_target.end());
       return masks;
     }
@@ -231,7 +232,7 @@ class GateBatchPlanner {
       if (!constraints_.Fits(cone)) continue;
 
       auto& masks = gate->IsMultiTarget() ? cones.multi_target
-                                         : cones.single_target;
+                                         : cones.zero_or_one_target;
       masks.push_back(constraints_.lanes | cone);
     }
     return cones;
@@ -288,12 +289,13 @@ class GateBatchPlanner {
                           QubitMask resident) {
     // A gate runs iff the tile covers its targets and all prerequisites.
     const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
-    const auto& single = cones.single_target;
+    const auto& basic = cones.zero_or_one_target;
     const auto& multi = cones.multi_target;
-    const unsigned one = std::count_if(single.begin(), single.end(), fits);
-    const unsigned many = std::count_if(multi.begin(), multi.end(), fits);
+    const auto num_basic = std::count_if(basic.begin(), basic.end(), fits);
+    const auto num_multi = std::count_if(multi.begin(), multi.end(), fits);
 
-    const double work = (one + many) * kGateWeight + many * kMultiTargetBonus;
+    const double work =
+        (num_basic + num_multi) * kGateWeight + num_multi * kMultiTargetBonus;
 
     // One remap pass can exchange several pairs of qubits.
     const unsigned swaps = PopCount(tile & ~resident);
@@ -301,9 +303,9 @@ class GateBatchPlanner {
     return work - cost;
   }
 
-  std::vector<ScoredTile> RankCones(
+  static std::vector<ScoredTile> RankCones(
       const FeasibleCones& cones, const std::vector<QubitMask>& maximal,
-      QubitMask resident) const {
+      QubitMask resident) {
     std::vector<ScoredTile> ranked;
     ranked.reserve(maximal.size());
     for (QubitMask mask : maximal) {
