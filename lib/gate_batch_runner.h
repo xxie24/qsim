@@ -44,8 +44,7 @@
 //       PrepareSimulation          validate parameters, extract gates/boundaries
 //       ExecuteThroughTimeStep     drain measurements and gates up to a window
 //       ExecuteRemainingOperations drain remaining measurement boundaries/gates
-//         ExecuteGatesUntil        drain gates before a boundary
-//           ExecutePendingGates    plan, place, build, execute, mark completed
+//         ExecuteGatesUntil        plan, place, build and execute until a boundary
 //             SimulateSingleTile   bypass planning when the state fits one tile
 //         Measure                  sample and collapse the full state
 //       RestoreIdentityQubitOrder  for State and callback overloads
@@ -360,12 +359,20 @@ class GateBatchRunner {
       const std::vector<unsigned>& times_to_measure_at = {}) {
     if (!ValidateParameters() || !backend_.Prepare()) return std::nullopt;
 
-    auto pending_gates = TimeHostWork(simulation_stats_.prepare_seconds, [&] {
-      return BuildPendingGates(circuit, times_to_measure_at);
+    auto result = TimeHostWork(simulation_stats_.prepare_seconds, [&] {
+      return PendingGateList::FromCircuit(
+          circuit, GateBatchBackend::kMaxGateQubits,
+          GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at);
     });
-    if (!pending_gates) return std::nullopt;
-    simulation_stats_.num_raw_gates = unsigned(pending_gates->Size());
-    return pending_gates;
+    if (const auto* error = std::get_if<CircuitError>(&result)) {
+      IO::errorf("qsim_gate_batch: %s.\n",
+                 gate_batch_internal::CircuitErrorMessage(*error));
+      return std::nullopt;
+    }
+
+    auto& gates = std::get<PendingGateList>(result);
+    simulation_stats_.num_raw_gates = unsigned(gates.Size());
+    return std::move(gates);
   }
 
   bool ExecuteThroughTimeStep(
@@ -424,10 +431,6 @@ class GateBatchRunner {
 
   bool ExecuteGatesUntil(PendingGateList& pending_gates, std::size_t gate_end) {
     pending_gates.SetGateEnd(gate_end);
-    return ExecutePendingGates(pending_gates);
-  }
-
-  bool ExecutePendingGates(PendingGateList& pending_gates) {
     if (!pending_gates.HasPendingGates()) return true;
 
     const GateBatchBuilder builder(param_, zones_, pending_gates);
@@ -490,21 +493,6 @@ class GateBatchRunner {
     measurement_results.push_back(std::move(result));
     ++simulation_stats_.num_measurements;
     return true;
-  }
-
-  template <typename Circuit>
-  static std::optional<PendingGateList> BuildPendingGates(
-      const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at) {
-    auto result = PendingGateList::FromCircuit(
-        circuit, GateBatchBackend::kMaxGateQubits,
-        GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at);
-    if (const auto* error = std::get_if<CircuitError>(&result)) {
-      IO::errorf("qsim_gate_batch: %s.\n",
-                 gate_batch_internal::CircuitErrorMessage(*error));
-      return std::nullopt;
-    }
-    return std::move(std::get<PendingGateList>(result));
   }
 
   void ApplySwaps(const std::vector<PositionSwap>& swaps) {
