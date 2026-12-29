@@ -21,6 +21,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <type_traits>
 #include <variant>
@@ -138,7 +139,7 @@ struct QubitZones {
   bool IsSingleTile() const { return tile_qubits == num_qubits; }
 };
 
-// A batch of gates from the pending list, in execution order.
+// Indices refer to the current pending window and expire at MarkCompleted().
 struct GateBatchPlan {
   std::vector<std::size_t> gate_indices;
   QubitMask target_mask = 0;  // Union of the gates' logical targets.
@@ -205,8 +206,7 @@ inline const char* CircuitErrorMessage(CircuitError error) {
   return "invalid circuit";
 }
 
-// A circuit gate to be scheduled. Points into the caller's circuit; `index` is
-// its position in the flat gate list.
+// A gate to be scheduled. The underlying gate belongs to the caller's circuit.
 template <typename FP>
 struct PendingGate {
   explicit PendingGate(const Gate<FP>& raw_gate)
@@ -226,7 +226,6 @@ struct PendingGate {
 
   const Gate<FP>* gate;
   const ControlledGate<FP>* controlled_gate = nullptr;
-  std::size_t index = 0;  // Assigned after sorting by timestep.
   QubitMask target_mask;  // Targets must fit in the tile.
   QubitMask all_mask;     // Targets and controls constrain gate ordering.
   bool is_diagonal;
@@ -259,9 +258,8 @@ struct MeasurementBoundary {
   Measurement measurement;
 };
 
-// The circuit's gates in timestep order, each marked applied once it has run.
-// The list never changes after FromCircuit. All gate pointers refer to the
-// caller's circuit, which must outlive this list.
+// The active window is a contiguous range of unexecuted gates in time order.
+// All gate pointers refer to the caller's circuit, which must outlive this list.
 template <typename FP>
 class PendingGateList {
  public:
@@ -318,13 +316,21 @@ class PendingGateList {
 
     list.OrderGatesByTimeStep();
     list.gate_end_ = list.gates_.size();
-    list.applied_.assign(list.gates_.size(), 0);
-    if (stats) stats->num_raw_gates = list.Size();
+    if (stats) stats->num_raw_gates = list.TotalGates();
     return list;
   }
 
-  std::size_t Size() const { return gates_.size(); }
-  const PendingGate& operator[](std::size_t i) const { return gates_[i]; }
+  // Measurement boundaries use absolute positions in the original list.
+  std::size_t TotalGates() const { return gates_.size(); }
+
+  auto begin() const { return gates_.begin() + first_pending_; }
+  auto end() const { return gates_.begin() + gate_end_; }
+  std::size_t Size() const { return gate_end_ - first_pending_; }
+  bool HasPendingGates() const { return first_pending_ < gate_end_; }
+  const PendingGate& operator[](std::size_t i) const {
+    assert(i < Size());
+    return begin()[i];
+  }
 
   const std::vector<MeasurementBoundary>& MeasurementBoundaries() const {
     return measurement_boundaries_;
@@ -342,28 +348,25 @@ class PendingGateList {
     gate_end_ = gate_end;
   }
 
-  // The first gate after `gate` not yet applied, or the first one at all when
-  // `gate` is nullptr. Stops at the active measurement boundary.
-  const PendingGate* NextPending(const PendingGate* gate = nullptr) const {
-    auto index = first_pending_;
-    if (gate) index = std::max(index, gate->index + 1);
-    while (index < gate_end_ && applied_[index]) ++index;
-    return index < gate_end_ ? &gates_[index] : nullptr;
-  }
-
-  bool HasPendingGates() const { return first_pending_ < gate_end_; }
-
   // Single-tile execution consumes the entire window in order.
   void MarkWindowCompleted() { first_pending_ = gate_end_; }
 
   void MarkCompleted(const GateBatchPlan& plan) {
-    for (std::size_t i : plan.gate_indices) {
-      assert(i >= first_pending_ && i < gate_end_ && !applied_[i]);
-      applied_[i] = 1;
+    for (auto i : plan.gate_indices) {
+      assert(i < Size());
+      auto& pending = gates_[first_pending_ + i];
+      assert(pending.gate != nullptr);
+      pending.gate = nullptr;
     }
-    while (first_pending_ < gates_.size() && applied_[first_pending_]) {
-      ++first_pending_;
-    }
+
+    // Compact toward the end so later windows keep their absolute positions.
+    // [A B C D | E F] minus B,D becomes [_ _ A C | E F].
+    auto first = std::make_reverse_iterator(gates_.begin() + gate_end_);
+    auto last = std::make_reverse_iterator(gates_.begin() + first_pending_);
+    auto kept = std::remove_if(first, last, [](const PendingGate& pending) {
+      return pending.gate == nullptr;
+    });
+    first_pending_ = kept.base() - gates_.begin();
   }
 
  private:
@@ -449,7 +452,6 @@ class PendingGateList {
         gates_.begin(), gates_.end(), [](const auto& a, const auto& b) {
           return a.gate->time < b.gate->time;
         });
-    for (std::size_t i = 0; i < gates_.size(); ++i) gates_[i].index = i;
     // Each boundary follows all gates in its timestep, including disjoint
     // gates originally listed after a measurement.
     std::size_t end = 0;
@@ -462,9 +464,6 @@ class PendingGateList {
   std::vector<MeasurementBoundary> measurement_boundaries_;
   std::size_t gate_end_ = 0;
   std::vector<PendingGate> gates_;
-  // Tracks out-of-order completion. Entries before first_pending_ are ignored.
-  std::vector<char> applied_;
-  // Every gate before this index is complete.
   std::size_t first_pending_ = 0;
 };
 

@@ -228,13 +228,12 @@ class GateBatchPlanner {
   FeasibleCones CollectFeasibleCones() const {
     CausalCones history;
     FeasibleCones cones;
-    for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
-         gate = pending_gates_.NextPending(gate)) {
+    for (const auto& gate : pending_gates_) {
       // Even a cone that exceeds capacity constrains later gates.
-      const auto cone = history.Advance(*gate);
+      const auto cone = history.Advance(gate);
       if (!constraints_.Fits(cone)) continue;
 
-      auto& masks = gate->IsMultiTarget() ? cones.multi_target
+      auto& masks = gate.IsMultiTarget() ? cones.multi_target
                                          : cones.zero_or_one_target;
       masks.push_back(constraints_.lanes | cone);
     }
@@ -357,12 +356,12 @@ class GateBatchPlanner {
     GateBatchPlan plan;
     BlockedQubits blocked;
     // A global phase can still run after every tile qubit is blocked.
-    for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
-         gate = pending_gates_.NextPending(gate)) {
-      if (gate->TargetsFit(tile_mask) && !blocked.IsBlocked(*gate)) {
-        plan.AddGate(gate->index, gate->target_mask);
+    for (std::size_t i = 0; i < pending_gates_.Size(); ++i) {
+      const auto& gate = pending_gates_[i];
+      if (gate.TargetsFit(tile_mask) && !blocked.IsBlocked(gate)) {
+        plan.AddGate(i, gate.target_mask);
       } else {
-        blocked.MarkBlocked(*gate);
+        blocked.MarkBlocked(gate);
       }
     }
     return plan;

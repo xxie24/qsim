@@ -58,9 +58,8 @@ class GateBatchBuilder {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     std::vector<MappedGate> mapped;
     mapped.reserve(pending_gates_.Size());
-    for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
-         gate = pending_gates_.NextPending(gate)) {
-      mapped.push_back(MapGate(*gate, layout, gate->gate->time));
+    for (const auto& pending : pending_gates_) {
+      mapped.push_back(MapGate(pending, layout, pending.gate->time));
     }
     return FuseAndConvert(mapped);
   }

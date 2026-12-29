@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <variant>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -64,6 +65,44 @@ TEST(PendingGateListTest, TimeErrorsTakePrecedenceOverGateWidth) {
   auto result = Gates::FromCircuit(circuit, 1, 1);
   ASSERT_TRUE(std::holds_alternative<CircuitError>(result));
   EXPECT_EQ(std::get<CircuitError>(result), CircuitError::kQubitOutOfRange);
+}
+
+TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
+  const TestCircuit circuit{
+      3,
+      {GateHd<float>::Create(2, 0), GateHd<float>::Create(0, 1),
+       GateHd<float>::Create(1, 2), GateHd<float>::Create(3, 1),
+       CreateMeasurement(3, {0}), GateHd<float>::Create(4, 0)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4);
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  auto& gates = std::get<Gates>(result);
+
+  const auto times = [&] {
+    std::vector<unsigned> pending;
+    for (const auto& entry : gates) {
+      EXPECT_EQ(&entry, &gates[pending.size()]);
+      pending.push_back(entry.gate->time);
+    }
+    EXPECT_EQ(pending.size(), gates.Size());
+    return pending;
+  };
+
+  gates.SetGateEnd(0);
+  EXPECT_TRUE(times().empty());
+  gates.SetGateEnd(gates.MeasurementBoundaries().front().gate_end);
+  EXPECT_EQ(times(), (std::vector<unsigned>{0, 1, 2, 3}));
+  gates.MarkCompleted({{3, 1}, gates[3].target_mask | gates[1].target_mask});
+  EXPECT_EQ(times(), (std::vector<unsigned>{0, 2}));
+  EXPECT_EQ(gates.GateEndAtOrBefore(3), 4);
+  gates.MarkCompleted({{0}, gates[0].target_mask});
+  EXPECT_EQ(times(), (std::vector<unsigned>{2}));
+  gates.MarkCompleted({{0}, gates[0].target_mask});
+  EXPECT_FALSE(gates.HasPendingGates());
+
+  gates.SetGateEnd(gates.TotalGates());
+  EXPECT_EQ(times(), (std::vector<unsigned>{4}));
+  gates.MarkWindowCompleted();
+  EXPECT_TRUE(times().empty());
 }
 
 TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {

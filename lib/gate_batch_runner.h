@@ -322,7 +322,7 @@ class GateBatchRunner {
         RestoreIdentityQubitOrder();
         measure(unsigned(k), state_space, state);
         if (boundary_index == pending_gates->MeasurementBoundaries().size() &&
-            gate_end == pending_gates->Size()) {
+            gate_end == pending_gates->TotalGates()) {
           break;
         }
       }
@@ -374,7 +374,7 @@ class GateBatchRunner {
       PendingGateList& pending_gates, std::size_t& boundary_index,
       std::vector<MeasurementResult>& measurement_results) {
     return ExecuteThroughTimeStep(pending_gates, boundary_index, std::nullopt,
-                                  pending_gates.Size(), measurement_results);
+                                  pending_gates.TotalGates(), measurement_results);
   }
 
   bool ValidateParameters() const {
