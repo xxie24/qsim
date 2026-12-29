@@ -173,26 +173,24 @@ inline const char* CircuitErrorMessage(CircuitError error) {
 // its position in the flat gate list.
 template <typename FP>
 struct PendingGate {
-  PendingGate(const Gate<FP>& raw_gate, std::size_t index)
+  explicit PendingGate(const Gate<FP>& raw_gate)
       : gate(&raw_gate),
-        index(index),
         target_mask(MakeQubitMask(raw_gate.qubits)),
         all_mask(target_mask),
         is_diagonal(IsDiagonalGate(raw_gate)) {}
 
-  PendingGate(const ControlledGate<FP>& controlled, std::size_t index)
-      : PendingGate(static_cast<const Gate<FP>&>(controlled), index) {
+  explicit PendingGate(const ControlledGate<FP>& controlled)
+      : PendingGate(static_cast<const Gate<FP>&>(controlled)) {
     controlled_gate = &controlled;
     all_mask |= MakeQubitMask(controlled.controlled_by);
   }
 
-  const qsim::Qubits& TargetQubits() const { return gate->qubits; }
   bool IsMultiTarget() const { return PopCount(target_mask) >= 2; }
   bool TargetsFit(QubitMask tile) const { return (target_mask & ~tile) == 0; }
 
   const Gate<FP>* gate;
   const ControlledGate<FP>* controlled_gate = nullptr;
-  std::size_t index;
+  std::size_t index = 0;  // Assigned after sorting by timestep.
   QubitMask target_mask;  // Targets must fit in the tile.
   QubitMask all_mask;     // Targets and controls constrain gate ordering.
   bool is_diagonal;
@@ -344,7 +342,7 @@ class PendingGateList {
   template <typename Circuit>
   static CircuitError ValidateCircuitTimeSteps(
       const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at = {}) {
+      const std::vector<unsigned>& times_to_measure_at) {
     // Caller-supplied callback timesteps must be non-decreasing for binary
     // search and forward execution.
     if (!std::is_sorted(times_to_measure_at.begin(), times_to_measure_at.end())) {
@@ -420,7 +418,7 @@ class PendingGateList {
   CircuitError AddGate(
       const GateType& gate, unsigned max_qubits, CircuitError too_many) {
     if (gate.qubits.size() > max_qubits) return too_many;
-    gates_.emplace_back(gate, gates_.size());
+    gates_.emplace_back(gate);
     return CircuitError::kOk;
   }
 

@@ -125,12 +125,11 @@ class GateBatchBuilder {
   // Sorts the qubits in ascending order, as the simulator expects, and permutes
   // the matrix to match.
   static void NormalizeGateQubitOrder(Qubits& qubits, Matrix<FP>& matrix) {
-    if (qubits.size() < 2) return;
-    auto permutation = NormalToGateOrderPermutation(qubits);
-    if (!permutation.empty()) {
-      MatrixShuffle(permutation, qubits.size(), matrix);
-      std::sort(qubits.begin(), qubits.end());
-    }
+    const auto permutation = NormalToGateOrderPermutation(qubits);
+    if (permutation.empty()) return;
+
+    MatrixShuffle(permutation, qubits.size(), matrix);
+    std::sort(qubits.begin(), qubits.end());
   }
 
   // Returns `raw_gate` rewritten to act on the physical positions that `layout`

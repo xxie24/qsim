@@ -510,7 +510,7 @@ class GateBatchRunner {
   template <typename Circuit>
   static std::optional<PendingGateList> BuildPendingGates(
       const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at = {}) {
+      const std::vector<unsigned>& times_to_measure_at) {
     auto result = PendingGateList::FromCircuit(
         circuit, GateBatchBackend::kMaxGateQubits,
         GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at);
