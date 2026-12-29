@@ -571,7 +571,6 @@ cc_library(
         "gate_batch_cone_planner.h",
         "gate_batch_mapping.h",
         "gate_batch_pending_gates.h",
-        "gate_batch_planner.h",
         "gate_batch_runner.h",
         "gate_batch_types.h",
         "qubit_layout.h",
