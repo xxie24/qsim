@@ -85,40 +85,26 @@ struct HasMaxFusedSize<
     T, std::void_t<decltype(std::declval<T>().max_fused_size)>>
     : std::true_type {};
 
-// Select disjoint physical swaps that move wanted qubits from positions
-// >= zone_end into unwanted slots in [zone_begin, zone_end). The caller
-// supplies a zone with enough slots. Prefer the highest available slots.
-struct GreedyQubitPlacement {
-  static std::vector<PositionSwap> PlanSwaps(
-      const QubitLayout& layout, QubitMask wanted,
-      unsigned zone_begin, unsigned zone_end) {
-    std::vector<PositionSwap> swaps;
-    auto evict_position = zone_end;
+// Move targets into the highest available tile positions above the SIMD
+// lanes. Update the layout and return the same swaps for the backend.
+class GreedyQubitPlacement {
+ public:
+  explicit GreedyQubitPlacement(const QubitZones& zones) : zones_(zones) {}
 
-    ForEachQubit(wanted, [&](unsigned q) {
+  std::vector<PositionSwap> Place(QubitMask targets, QubitLayout& layout) const {
+    std::vector<PositionSwap> swaps;
+    auto evict_position = zones_.tile_qubits;
+    ForEachQubit(targets, [&](unsigned q) {
       const auto position = layout.PhysicalPositionOf(q);
-      if (position < zone_end) return;
+      if (position < zones_.tile_qubits) return;
 
       do {
-        assert(evict_position > zone_begin);
+        assert(evict_position > zones_.lane_qubits);
         --evict_position;
-      } while (Contains(wanted, layout.LogicalQubitAt(evict_position)));
+      } while (Contains(targets, layout.LogicalQubitAt(evict_position)));
       swaps.push_back({evict_position, position});
     });
 
-    return swaps;
-  }
-};
-
-// Update the layout and return the same swaps for the backend to apply.
-template <typename Strategy>
-class QubitPlacement {
- public:
-  explicit QubitPlacement(const QubitZones& zones) : zones_(zones) {}
-
-  std::vector<PositionSwap> Place(QubitMask targets, QubitLayout& layout) const {
-    auto swaps = Strategy::PlanSwaps(
-        layout, targets, zones_.lane_qubits, zones_.tile_qubits);
     for (const auto& swap : swaps) {
       layout.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
     }
@@ -126,13 +112,15 @@ class QubitPlacement {
   }
 
  private:
-  const QubitZones& zones_;
+  QubitZones zones_;
 };
 
 }  // namespace gate_batch_internal
 
 // Derive from these defaults to override either algorithm independently, or
-// pass a custom planner template directly.
+// pass a custom planner template directly. A placement strategy takes the
+// zones at construction. Place(targets, layout) updates the layout and
+// returns the physical swaps to apply to the state.
 template <typename FP,
           template <typename...> class Planner =
               gate_batch_internal::GateBatchPlanner>
@@ -168,8 +156,7 @@ class GateBatchRunner {
 
  private:
   using GateBatchPlanner = typename GateBatchAlgorithms::GateBatchPlanner;
-  using QubitPlacement = gate_batch_internal::QubitPlacement<
-      typename GateBatchAlgorithms::QubitPlacement>;
+  using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
 
   template <typename MeasurementFunc>
   using EnableIfMeasurementFunc = std::enable_if_t<
