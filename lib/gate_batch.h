@@ -293,8 +293,10 @@ class PendingGateList {
     return PendingAtOrAfter(gate == nullptr ? first_pending_ : gate->index + 1);
   }
 
-  void MarkApplied(const std::vector<std::size_t>& indices) {
-    for (std::size_t i : indices) {
+  bool HasPendingGates() const { return first_pending_ < gate_end_; }
+
+  void MarkCompleted(const GateBatchPlan& plan) {
+    for (std::size_t i : plan.gate_indices) {
       assert(!applied_[i]);
       applied_[i] = 1;
     }

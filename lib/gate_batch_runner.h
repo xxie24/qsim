@@ -45,8 +45,8 @@
 //       ExecuteThroughTimeStep     drain measurements and gates up to a window
 //       ExecuteRemainingOperations drain remaining measurement boundaries/gates
 //         ExecuteGatesUntil        drain gates before a boundary
-//           SimulateSingleTile     one batch when the state fits one tile
-//           ExecuteNextGateBatch   otherwise plan, remap, and execute batches
+//           ExecutePendingGates    plan, place, build, execute, mark completed
+//             SimulateSingleTile   bypass planning when the state fits one tile
 //         Measure                  sample and collapse the full state
 //       RestoreIdentityQubitOrder  for State and callback overloads
 //       FinishSimulation
@@ -67,8 +67,8 @@
 
 #include "gate.h"
 #include "gate_batch.h"
-#include "gate_batch_planner.h"
 #include "gate_batch_builder.h"
+#include "gate_batch_planner.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 #include "util.h"
@@ -110,6 +110,25 @@ struct GreedyQubitPlacement {
   }
 };
 
+// Update the layout and return the same swaps for the backend to apply.
+template <typename Strategy>
+class QubitPlacement {
+ public:
+  explicit QubitPlacement(const QubitZones& zones) : zones_(zones) {}
+
+  std::vector<PositionSwap> Place(QubitMask targets, QubitLayout& layout) const {
+    auto swaps = Strategy::PlanSwaps(
+        layout, targets, zones_.lane_qubits, zones_.tile_qubits);
+    for (const auto& swap : swaps) {
+      layout.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
+    }
+    return swaps;
+  }
+
+ private:
+  const QubitZones& zones_;
+};
+
 }  // namespace gate_batch_internal
 
 // Derive from these defaults to override either algorithm independently, or
@@ -149,7 +168,8 @@ class GateBatchRunner {
 
  private:
   using GateBatchPlanner = typename GateBatchAlgorithms::GateBatchPlanner;
-  using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
+  using QubitPlacement = gate_batch_internal::QubitPlacement<
+      typename GateBatchAlgorithms::QubitPlacement>;
 
   template <typename MeasurementFunc>
   using EnableIfMeasurementFunc = std::enable_if_t<
@@ -407,8 +427,8 @@ class GateBatchRunner {
       return builder.BuildSingleTile(layout_, plan);
     });
     if (!gates) return ReportBuildFailure();
-    ExecuteFusedGates(*gates);
-    pending_gates.MarkApplied(plan.gate_indices);
+    ExecuteBatch(*gates);
+    pending_gates.MarkCompleted(plan);
     return true;
   }
 
@@ -423,16 +443,41 @@ class GateBatchRunner {
   }
 
   bool ExecutePendingGates(PendingGateList& pending_gates) {
-    if (pending_gates.NextPending() == nullptr) return true;
+    if (!pending_gates.HasPendingGates()) return true;
+
     const GateBatchBuilder builder(param_, zones_, pending_gates);
     if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
     const GateBatchPlanner planner(
         zones_, pending_gates, layout_, param_.max_lookahead_seeds);
-    while (pending_gates.NextPending() != nullptr) {
-      if (!ExecuteNextGateBatch(planner, builder, pending_gates)) return false;
+    const QubitPlacement placement(zones_);
+
+    while (pending_gates.HasPendingGates()) {
+      const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
+        return planner.PlanNextGateBatch();
+      });
+      if (plan.gate_indices.empty()) return ReportPlanningFailure();
+
+      const auto swaps = placement.Place(plan.target_mask, layout_);
+      ApplySwaps(swaps);
+
+      const auto gates = TimeHostWork(simulation_stats_.fuse_seconds, [&] {
+        return builder.Build(plan, layout_);
+      });
+      if (!gates) return ReportBuildFailure();
+
+      ExecuteBatch(*gates);
+      pending_gates.MarkCompleted(plan);
     }
     return true;
+  }
+
+  bool ReportPlanningFailure() const {
+    IO::errorf(
+        "qsim_gate_batch: a gate does not fit the remap slots "
+        "of %u tile qubits; use a larger tile_qubits.\n",
+        zones_.tile_qubits);
+    return false;
   }
 
   bool Measure(const Measurement& measurement,
@@ -462,43 +507,13 @@ class GateBatchRunner {
     return true;
   }
 
-  // Returns false after reporting an error (a gate that never fits, or a
-  // fuser failure).
-  bool ExecuteNextGateBatch(
-      const GateBatchPlanner& planner, const GateBatchBuilder& builder,
-      PendingGateList& pending_gates) {
-    const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
-      return planner.PlanNextGateBatch();
-    });
-    if (plan.gate_indices.empty()) {
-      IO::errorf(
-          "qsim_gate_batch: a gate does not fit the remap slots "
-          "of %u tile qubits; use a larger tile_qubits.\n",
-          zones_.tile_qubits);
-      return false;
-    }
-
-    MoveQubitsIntoZone(
-        plan.target_mask, zones_.lane_qubits, zones_.tile_qubits);
-
-    const auto executable_gates =
-        TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-          return builder.Build(plan, layout_);
-        });
-    if (!executable_gates) return ReportBuildFailure();
-    pending_gates.MarkApplied(plan.gate_indices);
-
-    ExecuteFusedGates(*executable_gates);
-    return true;
-  }
-
   template <typename Circuit>
   static std::optional<PendingGateList> BuildPendingGates(
       const Circuit& circuit,
       const std::vector<unsigned>& times_to_measure_at = {}) {
     auto result = PendingGateList::FromCircuit(
-        circuit, GateBatchBackend::kMaxGateQubits, GateBatchBackend::kMaxControlledGateQubits,
-        times_to_measure_at);
+        circuit, GateBatchBackend::kMaxGateQubits,
+        GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at);
     if (const auto* error = std::get_if<CircuitError>(&result)) {
       IO::errorf("qsim_gate_batch: %s.\n",
                  gate_batch_internal::CircuitErrorMessage(*error));
@@ -507,18 +522,7 @@ class GateBatchRunner {
     return std::move(std::get<PendingGateList>(result));
   }
 
-  void MoveQubitsIntoZone(
-      gate_batch_internal::QubitMask wanted, unsigned zone_begin,
-      unsigned zone_end) {
-    const auto swaps =
-        QubitPlacement::PlanSwaps(layout_, wanted, zone_begin, zone_end);
-    for (const auto& swap : swaps) {
-      layout_.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
-    }
-    ApplySwapsToState(swaps);
-  }
-
-  void ApplySwapsToState(const std::vector<PositionSwap>& swaps) {
+  void ApplySwaps(const std::vector<PositionSwap>& swaps) {
     if (swaps.empty()) return;
     TimeBackendWork(simulation_stats_.swap_seconds, [&] {
       backend_.ApplySwaps(swaps);
@@ -530,20 +534,19 @@ class GateBatchRunner {
     while (true) {
       const auto swaps = layout_.StepTowardIdentity();
       if (swaps.empty()) break;
-      ApplySwapsToState(swaps);
+      ApplySwaps(swaps);
       ++simulation_stats_.num_restore_passes;
     }
   }
 
-  void ExecuteFusedGates(const std::vector<ExecutableGate>& executable_gates) {
-    assert(std::all_of(executable_gates.begin(), executable_gates.end(),
-                       [](const auto& gate) {
-                         return gate.qubits.size() <= GateBatchBackend::kMaxGateQubits;
-                       }));
+  void ExecuteBatch(const std::vector<ExecutableGate>& gates) {
+    assert(std::all_of(gates.begin(), gates.end(), [](const auto& gate) {
+      return gate.qubits.size() <= GateBatchBackend::kMaxGateQubits;
+    }));
     ++simulation_stats_.num_gate_batches;
-    simulation_stats_.num_executable_gates += executable_gates.size();
+    simulation_stats_.num_executable_gates += gates.size();
     TimeBackendWork(simulation_stats_.gate_seconds, [&] {
-      backend_.ExecuteBatch(executable_gates);
+      backend_.ExecuteBatch(gates);
     });
   }
 
