@@ -53,7 +53,6 @@
 #ifndef GATE_BATCH_RUNNER_H_
 #define GATE_BATCH_RUNNER_H_
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -241,25 +240,8 @@ class GateBatchRunner {
  private:
   using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type, Fuser>;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
-  using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
   using QubitZones = gate_batch_internal::QubitZones;
   using CircuitError = gate_batch_internal::CircuitError;
-
-  // Counters and timings reported by LogSimulationSummary.
-  struct SimulationStats {
-    unsigned num_gate_batches = 0;
-    unsigned num_restore_passes = 0;
-    unsigned num_raw_gates = 0;
-    unsigned num_swaps = 0;
-    unsigned num_executable_gates = 0;
-    unsigned num_measurements = 0;
-    double prepare_seconds = 0.0;
-    double plan_seconds = 0.0;
-    double swap_seconds = 0.0;
-    double fuse_seconds = 0.0;
-    double gate_seconds = 0.0;
-    double measure_seconds = 0.0;
-  };
 
   // Whether Run undoes the qubit permutation the batches leave behind.
   enum class QubitOrderOnExit { kRestoreIdentity, kKeepPermuted };
@@ -281,7 +263,7 @@ class GateBatchRunner {
       const Parameter& param, unsigned num_qubits, State& state,
       QubitLayout& layout)
       : param_(param),
-        backend_(param, num_qubits, state),
+        backend_(param, num_qubits, state, &stats_),
         zones_{backend_.LaneQubits(), backend_.TileQubits(), num_qubits},
         layout_(layout),
         rgen_(param.seed) {
@@ -359,20 +341,16 @@ class GateBatchRunner {
       const std::vector<unsigned>& times_to_measure_at = {}) {
     if (!ValidateParameters() || !backend_.Prepare()) return std::nullopt;
 
-    auto result = TimeHostWork(simulation_stats_.prepare_seconds, [&] {
-      return PendingGateList::FromCircuit(
-          circuit, GateBatchBackend::kMaxGateQubits,
-          GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at);
-    });
+    auto result = PendingGateList::FromCircuit(
+        circuit, GateBatchBackend::kMaxGateQubits,
+        GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at, &stats_);
     if (const auto* error = std::get_if<CircuitError>(&result)) {
       IO::errorf("qsim_gate_batch: %s.\n",
                  gate_batch_internal::CircuitErrorMessage(*error));
       return std::nullopt;
     }
 
-    auto& gates = std::get<PendingGateList>(result);
-    simulation_stats_.num_raw_gates = unsigned(gates.Size());
-    return std::move(gates);
+    return std::get<PendingGateList>(std::move(result));
   }
 
   bool ExecuteThroughTimeStep(
@@ -415,11 +393,9 @@ class GateBatchRunner {
 
   bool SimulateSingleTile(const GateBatchBuilder& builder,
                           PendingGateList& pending_gates) {
-    const auto gates = TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-      return builder.BuildSingleTile(layout_);
-    });
+    const auto gates = builder.BuildSingleTile(layout_);
     if (!gates) return ReportBuildFailure();
-    ExecuteBatch(*gates);
+    backend_.ExecuteBatch(*gates);
     pending_gates.MarkWindowCompleted();
     return true;
   }
@@ -433,28 +409,24 @@ class GateBatchRunner {
     pending_gates.SetGateEnd(gate_end);
     if (!pending_gates.HasPendingGates()) return true;
 
-    const GateBatchBuilder builder(param_, zones_, pending_gates);
+    const GateBatchBuilder builder(param_, zones_, pending_gates, &stats_);
     if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
     const GateBatchPlanner planner(
-        zones_, pending_gates, layout_, param_.max_lookahead_seeds);
+        zones_, pending_gates, layout_, param_.max_lookahead_seeds, &stats_);
     const QubitPlacement placement(zones_);
 
     while (pending_gates.HasPendingGates()) {
-      const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
-        return planner.PlanNextGateBatch();
-      });
+      const auto plan = planner.PlanNextGateBatch();
       if (plan.gate_indices.empty()) return ReportPlanningFailure();
 
       const auto swaps = placement.Place(plan.target_mask, layout_);
-      ApplySwaps(swaps);
+      backend_.ApplySwaps(swaps);
 
-      const auto gates = TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-        return builder.Build(plan, layout_);
-      });
+      const auto gates = builder.Build(plan, layout_);
       if (!gates) return ReportBuildFailure();
 
-      ExecuteBatch(*gates);
+      backend_.ExecuteBatch(*gates);
       pending_gates.MarkCompleted(plan);
     }
     return true;
@@ -474,9 +446,7 @@ class GateBatchRunner {
     for (unsigned q : measurement.qubits) {
       physical_qubits.push_back(layout_.PhysicalPositionOf(q));
     }
-    auto result = TimeBackendWork(simulation_stats_.measure_seconds, [&] {
-      return backend_.Measure(physical_qubits, rgen_);
-    });
+    auto result = backend_.Measure(physical_qubits, rgen_);
     if (!result.valid) {
       IO::errorf("qsim_gate_batch: measurement failed.\n");
       return false;
@@ -491,36 +461,16 @@ class GateBatchRunner {
       if (result.bitstring[i]) result.bits |= bit;
     }
     measurement_results.push_back(std::move(result));
-    ++simulation_stats_.num_measurements;
     return true;
-  }
-
-  void ApplySwaps(const std::vector<PositionSwap>& swaps) {
-    if (swaps.empty()) return;
-    TimeBackendWork(simulation_stats_.swap_seconds, [&] {
-      backend_.ApplySwaps(swaps);
-    });
-    simulation_stats_.num_swaps += swaps.size();
   }
 
   void RestoreIdentityQubitOrder() {
     while (true) {
       const auto swaps = layout_.StepTowardIdentity();
       if (swaps.empty()) break;
-      ApplySwaps(swaps);
-      ++simulation_stats_.num_restore_passes;
+      backend_.ApplySwaps(swaps);
+      ++stats_.num_restore_passes;
     }
-  }
-
-  void ExecuteBatch(const std::vector<ExecutableGate>& gates) {
-    assert(std::all_of(gates.begin(), gates.end(), [](const auto& gate) {
-      return gate.qubits.size() <= GateBatchBackend::kMaxGateQubits;
-    }));
-    ++simulation_stats_.num_gate_batches;
-    simulation_stats_.num_executable_gates += gates.size();
-    TimeBackendWork(simulation_stats_.gate_seconds, [&] {
-      backend_.ExecuteBatch(gates);
-    });
   }
 
   double StartSimulationClock() {
@@ -534,45 +484,10 @@ class GateBatchRunner {
     LogSimulationSummary(simulation_start);
   }
 
-  // Adds elapsed wall time to `seconds` on destruction. Synchronizes
-  // `backend_to_sync`, if given, before and after so the time covers the
-  // backend work itself rather than the call that enqueued it.
-  struct ScopedTimer {
-    ScopedTimer(double& seconds, GateBatchBackend* backend_to_sync = nullptr)
-        : seconds(seconds), backend(backend_to_sync) {
-      if (backend) backend->Synchronize();
-      start = GetTime();
-    }
-    ~ScopedTimer() {
-      if (backend) backend->Synchronize();
-      seconds += GetTime() - start;
-    }
-
-    double& seconds;
-    GateBatchBackend* backend;
-    double start;
-  };
-
-  // Host-side work: preparation, planning, fusion.
-  template <typename Work>
-  auto TimeHostWork(double& seconds, Work&& work) {
-    const ScopedTimer timer(seconds);
-    return work();
-  }
-
-  // Backend work: gate, swap, and measurement passes. Timed precisely only at
-  // verbosity > 1, since the synchronization has a cost of its own.
-  template <typename Work>
-  auto TimeBackendWork(double& seconds, Work&& work) {
-    const ScopedTimer timer(
-        seconds, param_.verbosity > 1 ? &backend_ : nullptr);
-    return work();
-  }
-
   void LogSimulationSummary(double simulation_start) const {
     if (param_.verbosity == 0) return;
 
-    const auto& s = simulation_stats_;
+    const auto& s = stats_;
     IO::messagef("simu time is %g seconds.\n", GetTime() - simulation_start);
     IO::messagef(
         "gate-batch runner: %u gate batches, %u restore passes, "
@@ -589,13 +504,11 @@ class GateBatchRunner {
   }
 
   const Parameter& param_;
+  gate_batch_internal::GateBatchStats stats_;
   GateBatchBackend backend_;
   const QubitZones zones_;
   QubitLayout& layout_;
   RGen rgen_;
-
-  // Accumulated over the whole run; printed by LogSimulationSummary.
-  SimulationStats simulation_stats_;
 };
 
 }  // namespace qsim

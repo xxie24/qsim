@@ -22,16 +22,64 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
 #include "gate.h"
 #include "matrix.h"
 #include "operation_base.h"
+#include "util.h"
 
 namespace qsim {
 
 namespace gate_batch_internal {
+
+// Counters and timings reported by LogSimulationSummary.
+struct GateBatchStats {
+  unsigned num_gate_batches = 0;
+  unsigned num_restore_passes = 0;
+  unsigned num_raw_gates = 0;
+  unsigned num_swaps = 0;
+  unsigned num_executable_gates = 0;
+  unsigned num_measurements = 0;
+  double prepare_seconds = 0.0;
+  double plan_seconds = 0.0;
+  double swap_seconds = 0.0;
+  double fuse_seconds = 0.0;
+  double gate_seconds = 0.0;
+  double measure_seconds = 0.0;
+};
+
+// Pass a null counter to disable timing for standalone components.
+// A backend can synchronize before and after work to time actual execution.
+template <typename Backend = void>
+class ScopedTimer {
+ public:
+  explicit ScopedTimer(double* seconds, Backend* backend = nullptr)
+      : seconds_(seconds), backend_(backend) {
+    if (seconds_) start_ = Now();
+  }
+
+  ~ScopedTimer() {
+    if (seconds_) *seconds_ += Now() - start_;
+  }
+
+  ScopedTimer(const ScopedTimer&) = delete;
+  ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+ private:
+  double Now() const {
+    if constexpr (!std::is_void_v<Backend>) {
+      if (backend_) backend_->Synchronize();
+    }
+    return GetTime();
+  }
+
+  double* seconds_;
+  Backend* backend_;
+  double start_ = 0;
+};
 
 // Bit q represents logical qubit q, independent of its physical position.
 using QubitMask = std::uint64_t;
@@ -231,7 +279,9 @@ class PendingGateList {
   static std::variant<PendingGateList, CircuitError> FromCircuit(
       const Circuit& circuit, unsigned max_gate_qubits,
       unsigned max_controlled_gate_qubits,
-      const std::vector<unsigned>& times_to_measure_at = {}) {
+      const std::vector<unsigned>& times_to_measure_at = {},
+      GateBatchStats* stats = nullptr) {
+    const ScopedTimer timer(stats ? &stats->prepare_seconds : nullptr);
     const auto error =
         ValidateCircuitTimeSteps(circuit, times_to_measure_at);
     if (error != CircuitError::kOk) return error;
@@ -246,6 +296,7 @@ class PendingGateList {
     list.OrderGatesByTimeStep();
     list.gate_end_ = list.gates_.size();
     list.applied_.assign(list.gates_.size(), 0);
+    if (stats) stats->num_raw_gates = list.Size();
     return list;
   }
 

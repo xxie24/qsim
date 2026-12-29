@@ -116,13 +116,16 @@ class GateBatchPlanner {
 
   GateBatchPlanner(
       const QubitZones& zones, const PendingGateList& pending_gates,
-      const QubitLayout& layout, unsigned max_lookahead_seeds)
+      const QubitLayout& layout, unsigned max_lookahead_seeds,
+      GateBatchStats* stats = nullptr)
       : constraints_(zones, layout),
         pending_gates_(pending_gates),
         layout_(layout),
-        max_lookahead_seeds_(max_lookahead_seeds) {}
+        max_lookahead_seeds_(max_lookahead_seeds),
+        stats_(stats) {}
 
   GateBatchPlan PlanNextGateBatch() const {
+    const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
     const auto cones = CollectFeasibleCones();
     const auto maximal_cones = KeepMaximalCones(cones.Candidates());
     const auto resident = QubitsBelow(layout_, constraints_.tile_qubits);
@@ -369,6 +372,7 @@ class GateBatchPlanner {
   const PendingGateList& pending_gates_;
   const QubitLayout& layout_;
   const unsigned max_lookahead_seeds_;
+  GateBatchStats* stats_;
 };
 
 }  // namespace gate_batch_internal

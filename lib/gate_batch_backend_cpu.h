@@ -18,6 +18,7 @@
 #define GATE_BATCH_BACKEND_CPU_H_
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -184,8 +185,10 @@ class CpuGateBatchBackend {
 
   template <typename RunnerParameter>
   CpuGateBatchBackend(
-      const RunnerParameter& param, unsigned num_qubits, State& state)
-      : verbosity_(param.verbosity),
+      const RunnerParameter& param, unsigned num_qubits, State& state,
+      gate_batch_internal::GateBatchStats* stats = nullptr)
+      : stats_(stats),
+        verbosity_(param.verbosity),
         active_threads_(
             gate_batch_internal::ClampToPhysicalCores(param.num_threads)),
         min_tile_qubits_(
@@ -219,12 +222,23 @@ class CpuGateBatchBackend {
   }
 
   void ApplySwaps(const std::vector<PositionSwap>& swaps) {
+    if (swaps.empty()) return;
+    if (stats_) stats_->num_swaps += swaps.size();
+    const auto timer = TimeBackendWork(&Stats::swap_seconds);
     ApplyBitPairSwaps(
         state_data_, partition_.num_state_qubits, kLaneQubits, swaps,
         active_threads_);
   }
 
   void ExecuteBatch(const std::vector<ExecutableGate>& gates) const {
+    assert(std::all_of(gates.begin(), gates.end(), [](const auto& gate) {
+      return gate.qubits.size() <= kMaxGateQubits;
+    }));
+    if (stats_) {
+      ++stats_->num_gate_batches;
+      stats_->num_executable_gates += gates.size();
+    }
+    const auto timer = TimeBackendWork(&Stats::gate_seconds);
     if (partition_.num_tiles == 1) {
       ExecuteSingleTileBatch(gates);
     } else {
@@ -235,15 +249,24 @@ class CpuGateBatchBackend {
   template <typename RGen>
   typename StateSpace::MeasurementResult Measure(
       const Qubits& physical_qubits, RGen& rgen) const {
+    const auto timer = TimeBackendWork(&Stats::measure_seconds);
     auto full_view = StateSpace::Create(state_data_, partition_.num_state_qubits);
     StateSpace state_space(active_threads_);
-    return state_space.Measure(physical_qubits, rgen, full_view);
+    auto result = state_space.Measure(physical_qubits, rgen, full_view);
+    if (stats_ && result.valid) ++stats_->num_measurements;
+    return result;
   }
 
   void Synchronize() const {}
 
  private:
   using TilePartition = gate_batch_internal::TilePartition<StateSpace>;
+  using Stats = gate_batch_internal::GateBatchStats;
+
+  auto TimeBackendWork(double Stats::*seconds) const {
+    return gate_batch_internal::ScopedTimer(
+        stats_ ? &(stats_->*seconds) : nullptr, verbosity_ > 1 ? this : nullptr);
+  }
 
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
@@ -318,6 +341,7 @@ class CpuGateBatchBackend {
         static_cast<long long>(partition_.num_tiles), active_threads_);
   }
 
+  Stats* stats_;
   const unsigned verbosity_;
   const unsigned active_threads_;
   const unsigned min_tile_qubits_;

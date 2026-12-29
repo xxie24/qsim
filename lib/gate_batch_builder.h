@@ -42,17 +42,20 @@ class GateBatchBuilder {
 
   GateBatchBuilder(
       const typename Fuser::Parameter& param, const QubitZones& zones,
-      const PendingGateList<FP>& pending_gates)
-      : param_(param), zones_(zones), pending_gates_(pending_gates) {}
+      const PendingGateList<FP>& pending_gates, GateBatchStats* stats = nullptr)
+      : param_(param), zones_(zones), pending_gates_(pending_gates),
+        stats_(stats) {}
 
   std::optional<ExecutableBatch> Build(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
+    const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     return FuseAndConvert(MapBatch(plan, layout));
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
   std::optional<ExecutableBatch> BuildSingleTile(
       const QubitLayout& layout) const {
+    const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     std::vector<MappedGate> mapped;
     mapped.reserve(pending_gates_.Size());
     for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
@@ -212,6 +215,7 @@ class GateBatchBuilder {
   const typename Fuser::Parameter& param_;
   const QubitZones& zones_;
   const PendingGateList<FP>& pending_gates_;
+  GateBatchStats* stats_;
 };
 
 }  // namespace gate_batch_internal
