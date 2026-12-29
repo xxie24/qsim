@@ -297,7 +297,7 @@ class GateBatchRunner {
       QubitLayout& layout)
       : param_(param),
         backend_(param, num_qubits, state),
-        zones_(QubitZones::ForBackend(backend_, num_qubits)),
+        zones_{backend_.LaneQubits(), backend_.TileQubits(), num_qubits},
         layout_(layout),
         rgen_(param.seed) {
     assert(layout_.NumQubits() == num_qubits);

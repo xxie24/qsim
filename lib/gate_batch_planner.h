@@ -125,7 +125,7 @@ class GateBatchPlanner {
   GateBatchPlan PlanNextGateBatch() const {
     const auto cones = CollectFeasibleCones();
     const auto maximal_cones = KeepMaximalCones(cones.Candidates());
-    const auto resident = ResidentQubits();
+    const auto resident = QubitsBelow(layout_, constraints_.tile_qubits);
     const auto ranked = RankCones(cones, maximal_cones, resident);
     return BuildPackedPlan(cones, ranked, resident);
   }
@@ -136,23 +136,25 @@ class GateBatchPlanner {
 
   using PendingGate = typename PendingGateList::PendingGate;
 
-  // Only positions above the SIMD lanes can change between batches.
+  static QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
+    QubitMask mask = 0;
+    for (unsigned p = 0; p < end; ++p) {
+      mask |= QubitMask{1} << layout.LogicalQubitAt(p);
+    }
+    return mask;
+  }
+
+  // Fixed SIMD lanes occupy tile positions even when no gate targets them.
   struct TileConstraints {
     TileConstraints(const QubitZones& zones, const QubitLayout& layout)
-        : tile_qubits(zones.tile_qubits), remap_slots(zones.NumRemapSlots()) {
-      for (unsigned p = 0; p < FirstRemapSlot(); ++p) {
-        lanes |= QubitMask{1} << layout.LogicalQubitAt(p);
-      }
-    }
+        : tile_qubits(zones.tile_qubits),
+          lanes(QubitsBelow(layout, std::min(zones.lane_qubits, tile_qubits))) {}
 
-    QubitMask lanes = 0;
     unsigned tile_qubits;
-    unsigned remap_slots;
-
-    unsigned FirstRemapSlot() const { return tile_qubits - remap_slots; }
+    QubitMask lanes;
 
     bool Fits(QubitMask targets) const {
-      return PopCount(targets & ~lanes) <= remap_slots;
+      return PopCount(targets | lanes) <= tile_qubits;
     }
   };
 
@@ -164,15 +166,6 @@ class GateBatchPlanner {
       return score > other.score;
     }
   };
-
-  QubitMask ResidentQubits() const {
-    QubitMask resident = constraints_.lanes;
-    for (unsigned p = constraints_.FirstRemapSlot();
-         p < constraints_.tile_qubits; ++p) {
-      resident |= QubitMask{1} << layout_.LogicalQubitAt(p);
-    }
-    return resident;
-  }
 
   // On one wire, a diagonal gate can pass the diagonal gates since the
   // last non-diagonal gate. A non-diagonal gate must wait for both histories.
