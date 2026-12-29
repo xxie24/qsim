@@ -95,6 +95,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -159,6 +160,10 @@ class ConeGateBatchPlanner {
   struct ScoredTile {
     double score;
     QubitMask mask;
+
+    bool operator>(const ScoredTile& other) const {
+      return score > other.score;
+    }
   };
 
   QubitMask ResidentQubits() const {
@@ -310,10 +315,8 @@ class ConeGateBatchPlanner {
     for (QubitMask mask : maximal) {
       ranked.push_back({ScoreTile(cones, mask, resident), mask});
     }
-    std::sort(ranked.begin(), ranked.end(),
-              [](const ScoredTile& a, const ScoredTile& b) {
-                return a.score != b.score ? a.score > b.score : a.mask < b.mask;
-              });
+
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
     return ranked;
   }
 
@@ -345,8 +348,8 @@ class ConeGateBatchPlanner {
       // The best unpacked seed already beats or ties every unchanged seed.
       if (packed == seed) continue;
 
-      const double score = ScoreTile(cones, packed, resident);
-      if (score > best.score) best = {score, packed};
+      const ScoredTile candidate{ScoreTile(cones, packed, resident), packed};
+      if (candidate > best) best = candidate;
     }
     return BuildPlan(best.mask);
   }
