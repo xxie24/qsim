@@ -276,14 +276,20 @@ class PendingGateList {
   // The first gate after `gate` not yet applied, or the first one at all when
   // `gate` is nullptr. Stops at the active measurement boundary.
   const PendingGate* NextPending(const PendingGate* gate = nullptr) const {
-    return PendingAtOrAfter(gate == nullptr ? first_pending_ : gate->index + 1);
+    auto index = first_pending_;
+    if (gate) index = std::max(index, gate->index + 1);
+    while (index < gate_end_ && applied_[index]) ++index;
+    return index < gate_end_ ? &gates_[index] : nullptr;
   }
 
   bool HasPendingGates() const { return first_pending_ < gate_end_; }
 
+  // Single-tile execution consumes the entire window in order.
+  void MarkWindowCompleted() { first_pending_ = gate_end_; }
+
   void MarkCompleted(const GateBatchPlan& plan) {
     for (std::size_t i : plan.gate_indices) {
-      assert(!applied_[i]);
+      assert(i >= first_pending_ && i < gate_end_ && !applied_[i]);
       applied_[i] = 1;
     }
     while (first_pending_ < gates_.size() && applied_[first_pending_]) {
@@ -423,16 +429,12 @@ class PendingGateList {
     }
   }
 
-  const PendingGate* PendingAtOrAfter(std::size_t index) const {
-    while (index < gate_end_ && applied_[index]) ++index;
-    return index < gate_end_ ? &gates_[index] : nullptr;
-  }
-
   std::vector<MeasurementBoundary> measurement_boundaries_;
   std::size_t gate_end_ = 0;
   std::vector<PendingGate> gates_;
+  // Tracks out-of-order completion. Entries before first_pending_ are ignored.
   std::vector<char> applied_;
-  // Every gate before this index is applied.
+  // Every gate before this index is complete.
   std::size_t first_pending_ = 0;
 };
 

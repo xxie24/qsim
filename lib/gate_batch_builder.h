@@ -38,25 +38,26 @@ namespace gate_batch_internal {
 template <typename FP, typename Fuser>
 class GateBatchBuilder {
  public:
+  using ExecutableBatch = std::vector<ExecutableGate<FP>>;
+
   GateBatchBuilder(
       const typename Fuser::Parameter& param, const QubitZones& zones,
       const PendingGateList<FP>& pending_gates)
       : param_(param), zones_(zones), pending_gates_(pending_gates) {}
 
-  std::optional<std::vector<ExecutableGate<FP>>> Build(
+  std::optional<ExecutableBatch> Build(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
     return FuseAndConvert(MapBatch(plan, layout));
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
-  std::optional<std::vector<ExecutableGate<FP>>> BuildSingleTile(
-      const QubitLayout& layout, GateBatchPlan& plan) const {
+  std::optional<ExecutableBatch> BuildSingleTile(
+      const QubitLayout& layout) const {
     std::vector<MappedGate> mapped;
     mapped.reserve(pending_gates_.Size());
     for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
          gate = pending_gates_.NextPending(gate)) {
       mapped.push_back(MapGate(*gate, layout, gate->gate->time));
-      plan.AddGate(gate->index, gate->target_mask);
     }
     return FuseAndConvert(mapped);
   }
@@ -66,8 +67,8 @@ class GateBatchBuilder {
 
   std::vector<MappedGate> MapBatch(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
-    std::vector<MappedGate> batch_gates;
-    batch_gates.reserve(plan.gate_indices.size());
+    std::vector<MappedGate> mapped;
+    mapped.reserve(plan.gate_indices.size());
 
     // Gates sharing any target or control retain their order. Independent
     // gates share layers so the fuser can combine them.
@@ -79,12 +80,12 @@ class GateBatchBuilder {
         time = std::max(time, next_time[q]);
       });
       ForEachQubit(gate.all_mask, [&](unsigned q) { next_time[q] = time + 1; });
-      batch_gates.push_back(MapGate(gate, layout, time));
+      mapped.push_back(MapGate(gate, layout, time));
     }
     std::stable_sort(
-        batch_gates.begin(), batch_gates.end(),
+        mapped.begin(), mapped.end(),
         [](const auto& a, const auto& b) { return OpTime(a) < OpTime(b); });
-    return batch_gates;
+    return mapped;
   }
 
   // Target matrix order and control-value order are independent. Sorting the
@@ -149,33 +150,32 @@ class GateBatchBuilder {
     return physical_gate;
   }
 
-  std::optional<std::vector<ExecutableGate<FP>>> FuseAndConvert(
-      const std::vector<MappedGate>& batch_gates) const {
+  std::optional<ExecutableBatch> FuseAndConvert(
+      const std::vector<MappedGate>& mapped) const {
     // The fuser tracks dependencies on targets and controls, including controls
     // above the tile. Only targets of ordinary gates enter fused matrices, so
     // those matrices still act entirely within the tile.
-    auto fused_ops = Fuser::FuseGates(param_, zones_.num_qubits, batch_gates);
-    if (fused_ops.empty() && !batch_gates.empty()) {
+    auto fused_ops = Fuser::FuseGates(param_, zones_.num_qubits, mapped);
+    if (fused_ops.empty() && !mapped.empty()) {
       return std::nullopt;
     }
 
     // Controlled gates pass through the fuser as const pointers into
-    // batch_gates. Copy their data so executable gates own it after
-    // batch_gates expires.
-    std::vector<ExecutableGate<FP>> executable_gates;
-    executable_gates.reserve(fused_ops.size());
+    // mapped. Copy their data before the mapped gates expire.
+    ExecutableBatch executable;
+    executable.reserve(fused_ops.size());
     for (auto& operation : fused_ops) {
       const auto& const_operation = std::as_const(operation);
       if (const auto* controlled =
               OpGetAlternative<ControlledGate<FP>>(const_operation)) {
-        executable_gates.push_back(MakeExecutableGate(*controlled));
+        executable.push_back(MakeExecutableGate(*controlled));
       } else {
         auto* fused = OpGetAlternative<FusedGate<FP>>(operation);
         assert(fused != nullptr);
-        executable_gates.push_back(MakeExecutableGate(*fused));
+        executable.push_back(MakeExecutableGate(*fused));
       }
     }
-    return executable_gates;
+    return executable;
   }
 
   ExecutableGate<FP> MakeExecutableGate(FusedGate<FP>& fused) const {

@@ -256,7 +256,6 @@ class GateBatchRunner {
   using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type, Fuser>;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
-  using GateBatchPlan = gate_batch_internal::GateBatchPlan;
   using QubitZones = gate_batch_internal::QubitZones;
   using CircuitError = gate_batch_internal::CircuitError;
 
@@ -422,13 +421,12 @@ class GateBatchRunner {
 
   bool SimulateSingleTile(const GateBatchBuilder& builder,
                           PendingGateList& pending_gates) {
-    GateBatchPlan plan;
     const auto gates = TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-      return builder.BuildSingleTile(layout_, plan);
+      return builder.BuildSingleTile(layout_);
     });
     if (!gates) return ReportBuildFailure();
     ExecuteBatch(*gates);
-    pending_gates.MarkCompleted(plan);
+    pending_gates.MarkWindowCompleted();
     return true;
   }
 
