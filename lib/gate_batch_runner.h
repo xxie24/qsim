@@ -139,7 +139,7 @@ class GateBatchRunner {
   static_assert(
       std::is_same_v<fp_type, float>,
       "GateBatchRunner requires a float state space.");
-  // BuildExecutableGates relies on the fuser wrapping every ordinary gate in
+  // GateBatchBuilder relies on the fuser wrapping every ordinary gate in
   // a FusedGate, as MultiQubitGateFuser does. The deprecated BasicGateFuser
   // passes 3+ qubit gates through unfused and has no max_fused_size.
   static_assert(
@@ -233,8 +233,7 @@ class GateBatchRunner {
   }
 
  private:
-  using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type>;
-  using MappedGate = typename GateBatchBuilder::MappedGate;
+  using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type, Fuser>;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
   using GateBatchPlan = gate_batch_internal::GateBatchPlan;
@@ -401,28 +400,21 @@ class GateBatchRunner {
     return true;
   }
 
-  // Execute the pending gates before the boundary in one tile. Circuit
-  // times are retained for fusion dependency tracking.
-  bool SimulateSingleTile(PendingGateList& pending_gates) {
-    std::vector<MappedGate> mapped_gates;
-    std::vector<std::size_t> indices;
-    mapped_gates.reserve(pending_gates.Size());
-    for (const auto* gate = pending_gates.NextPending(); gate != nullptr;
-         gate = pending_gates.NextPending(gate)) {
-      mapped_gates.push_back(GateBatchBuilder::MapGate(*gate, layout_, gate->gate->time));
-      indices.push_back(gate->index);
-    }
-
-    const auto executable_gates =
-        TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-          return BuildExecutableGates(mapped_gates);
-        });
-    if (!executable_gates) return false;
-
-    ExecuteFusedGates(*executable_gates);
-    pending_gates.MarkApplied(indices);
-    simulation_stats_.num_gate_batches += mapped_gates.empty() ? 0 : 1;
+  bool SimulateSingleTile(const GateBatchBuilder& builder,
+                          PendingGateList& pending_gates) {
+    GateBatchPlan plan;
+    const auto gates = TimeHostWork(simulation_stats_.fuse_seconds, [&] {
+      return builder.BuildSingleTile(layout_, plan);
+    });
+    if (!gates) return ReportBuildFailure();
+    ExecuteFusedGates(*gates);
+    pending_gates.MarkApplied(plan.gate_indices);
     return true;
+  }
+
+  static bool ReportBuildFailure() {
+    IO::errorf("qsim_gate_batch: fuser failed on a gate batch.\n");
+    return false;
   }
 
   bool ExecuteGatesUntil(PendingGateList& pending_gates, std::size_t gate_end) {
@@ -432,12 +424,13 @@ class GateBatchRunner {
 
   bool ExecutePendingGates(PendingGateList& pending_gates) {
     if (pending_gates.NextPending() == nullptr) return true;
-    if (zones_.IsSingleTile()) return SimulateSingleTile(pending_gates);
+    const GateBatchBuilder builder(param_, zones_, pending_gates);
+    if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
     const GateBatchPlanner planner(
         zones_, pending_gates, layout_, param_.max_lookahead_seeds);
     while (pending_gates.NextPending() != nullptr) {
-      if (!ExecuteNextGateBatch(planner, pending_gates)) return false;
+      if (!ExecuteNextGateBatch(planner, builder, pending_gates)) return false;
     }
     return true;
   }
@@ -472,7 +465,8 @@ class GateBatchRunner {
   // Returns false after reporting an error (a gate that never fits, or a
   // fuser failure).
   bool ExecuteNextGateBatch(
-      const GateBatchPlanner& planner, PendingGateList& pending_gates) {
+      const GateBatchPlanner& planner, const GateBatchBuilder& builder,
+      PendingGateList& pending_gates) {
     const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
       return planner.PlanNextGateBatch();
     });
@@ -489,15 +483,12 @@ class GateBatchRunner {
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-          const GateBatchBuilder builder(zones_, pending_gates);
-          const auto batch_gates = builder.MapBatch(plan, layout_);
-          return BuildExecutableGates(batch_gates);
+          return builder.Build(plan, layout_);
         });
-    if (!executable_gates) return false;
+    if (!executable_gates) return ReportBuildFailure();
     pending_gates.MarkApplied(plan.gate_indices);
 
     ExecuteFusedGates(*executable_gates);
-    ++simulation_stats_.num_gate_batches;
     return true;
   }
 
@@ -544,71 +535,13 @@ class GateBatchRunner {
     }
   }
 
-  std::optional<std::vector<ExecutableGate>> BuildExecutableGates(
-      const std::vector<MappedGate>& batch_gates) {
-    // The fuser tracks dependencies on targets and controls, including controls
-    // above the tile. Only targets of ordinary gates enter fused matrices, so
-    // those matrices still act entirely within the tile.
-    auto fused_ops =
-        Fuser::FuseGates(param_, zones_.num_qubits, batch_gates);
-    if (fused_ops.empty() && !batch_gates.empty()) {
-      IO::errorf("qsim_gate_batch: fuser failed on a gate batch.\n");
-      return std::nullopt;
-    }
-
-    // Controlled gates pass through the fuser as const pointers into
-    // batch_gates. Copy their data so executable gates own it after
-    // batch_gates expires.
-    std::vector<ExecutableGate> executable_gates;
-    executable_gates.reserve(fused_ops.size());
-    for (auto& operation : fused_ops) {
-      const auto& const_operation = std::as_const(operation);
-      if (const auto* controlled =
-              OpGetAlternative<ControlledGate<fp_type>>(const_operation)) {
-        executable_gates.push_back(MakeExecutableControlledGate(*controlled));
-      } else {
-        auto* fused = OpGetAlternative<FusedGate<fp_type>>(operation);
-        assert(fused != nullptr);
-        executable_gates.push_back(MakeExecutableFusedGate(*fused));
-      }
-    }
-    simulation_stats_.num_executable_gates += executable_gates.size();
-    return executable_gates;
-  }
-
-  ExecutableGate MakeExecutableFusedGate(FusedGate<fp_type>& fused) const {
-    // Fused qubits are sorted, so the last index determines tile containment.
-    assert(fused.qubits.size() <= GateBatchBackend::kMaxGateQubits);
-    assert(fused.qubits.empty() || fused.qubits.back() < zones_.tile_qubits);
-    ExecutableGate gate;
-    gate.qubits = std::move(fused.qubits);
-    gate.matrix = std::move(fused.matrix);
-    return gate;
-  }
-
-  // Split controls by physical position after remapping. The backend sees
-  // local control indices plus a predicate on the tile index.
-  ExecutableGate MakeExecutableControlledGate(
-      const ControlledGate<fp_type>& controlled) const {
-    ExecutableGate gate;
-    gate.qubits = controlled.qubits;
-    gate.matrix = controlled.matrix;
-    for (unsigned i = 0; i < controlled.controlled_by.size(); ++i) {
-      const auto position = controlled.controlled_by[i];
-      const auto value = (controlled.cmask >> i) & 1;
-      if (position < zones_.tile_qubits) {
-        gate.control_values |= value << gate.controls.size();
-        gate.controls.push_back(position);
-      } else {
-        const auto bit = uint64_t{1} << (position - zones_.tile_qubits);
-        gate.tile_control_mask |= bit;
-        if (value) gate.tile_control_values |= bit;
-      }
-    }
-    return gate;
-  }
-
   void ExecuteFusedGates(const std::vector<ExecutableGate>& executable_gates) {
+    assert(std::all_of(executable_gates.begin(), executable_gates.end(),
+                       [](const auto& gate) {
+                         return gate.qubits.size() <= GateBatchBackend::kMaxGateQubits;
+                       }));
+    ++simulation_stats_.num_gate_batches;
+    simulation_stats_.num_executable_gates += executable_gates.size();
     TimeBackendWork(simulation_stats_.gate_seconds, [&] {
       backend_.ExecuteBatch(executable_gates);
     });

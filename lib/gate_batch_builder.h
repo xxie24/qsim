@@ -16,7 +16,10 @@
 #define GATE_BATCH_BUILDER_H_
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -30,15 +33,36 @@
 namespace qsim {
 namespace gate_batch_internal {
 
-// Convert planned logical gates to physical gates in fusion order.
-template <typename FP>
+// Map logical gates to the current layout, fuse them, and separate tile
+// controls from local controls. The resulting gates own their matrices.
+template <typename FP, typename Fuser>
 class GateBatchBuilder {
  public:
-  using MappedGate = std::variant<Gate<FP>, ControlledGate<FP>>;
-
   GateBatchBuilder(
-      const QubitZones& zones, const PendingGateList<FP>& pending_gates)
-      : zones_(zones), pending_gates_(pending_gates) {}
+      const typename Fuser::Parameter& param, const QubitZones& zones,
+      const PendingGateList<FP>& pending_gates)
+      : param_(param), zones_(zones), pending_gates_(pending_gates) {}
+
+  std::optional<std::vector<ExecutableGate<FP>>> Build(
+      const GateBatchPlan& plan, const QubitLayout& layout) const {
+    return FuseAndConvert(MapBatch(plan, layout));
+  }
+
+  // A single tile needs no scheduling. Preserve the original circuit times.
+  std::optional<std::vector<ExecutableGate<FP>>> BuildSingleTile(
+      const QubitLayout& layout, GateBatchPlan& plan) const {
+    std::vector<MappedGate> mapped;
+    mapped.reserve(pending_gates_.Size());
+    for (const auto* gate = pending_gates_.NextPending(); gate != nullptr;
+         gate = pending_gates_.NextPending(gate)) {
+      mapped.push_back(MapGate(*gate, layout, gate->gate->time));
+      plan.AddGate(gate->index, gate->target_mask);
+    }
+    return FuseAndConvert(mapped);
+  }
+
+ private:
+  using MappedGate = std::variant<Gate<FP>, ControlledGate<FP>>;
 
   std::vector<MappedGate> MapBatch(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
@@ -98,7 +122,6 @@ class GateBatchBuilder {
     return physical;
   }
 
- private:
   // Sorts the qubits in ascending order, as the simulator expects, and permutes
   // the matrix to match.
   static void NormalizeGateQubitOrder(Qubits& qubits, Matrix<FP>& matrix) {
@@ -127,6 +150,67 @@ class GateBatchBuilder {
     return physical_gate;
   }
 
+  std::optional<std::vector<ExecutableGate<FP>>> FuseAndConvert(
+      const std::vector<MappedGate>& batch_gates) const {
+    // The fuser tracks dependencies on targets and controls, including controls
+    // above the tile. Only targets of ordinary gates enter fused matrices, so
+    // those matrices still act entirely within the tile.
+    auto fused_ops = Fuser::FuseGates(param_, zones_.num_qubits, batch_gates);
+    if (fused_ops.empty() && !batch_gates.empty()) {
+      return std::nullopt;
+    }
+
+    // Controlled gates pass through the fuser as const pointers into
+    // batch_gates. Copy their data so executable gates own it after
+    // batch_gates expires.
+    std::vector<ExecutableGate<FP>> executable_gates;
+    executable_gates.reserve(fused_ops.size());
+    for (auto& operation : fused_ops) {
+      const auto& const_operation = std::as_const(operation);
+      if (const auto* controlled =
+              OpGetAlternative<ControlledGate<FP>>(const_operation)) {
+        executable_gates.push_back(MakeExecutableGate(*controlled));
+      } else {
+        auto* fused = OpGetAlternative<FusedGate<FP>>(operation);
+        assert(fused != nullptr);
+        executable_gates.push_back(MakeExecutableGate(*fused));
+      }
+    }
+    return executable_gates;
+  }
+
+  ExecutableGate<FP> MakeExecutableGate(FusedGate<FP>& fused) const {
+    // Fused qubits are sorted, so the last index determines tile containment.
+    assert(fused.qubits.empty() || fused.qubits.back() < zones_.tile_qubits);
+    ExecutableGate<FP> gate;
+    gate.qubits = std::move(fused.qubits);
+    gate.matrix = std::move(fused.matrix);
+    return gate;
+  }
+
+  // Split controls by physical position after remapping. The backend sees
+  // local control indices plus a predicate on the tile index.
+  ExecutableGate<FP> MakeExecutableGate(
+      const ControlledGate<FP>& controlled) const {
+    ExecutableGate<FP> gate;
+    gate.qubits = controlled.qubits;
+    gate.matrix = controlled.matrix;
+    for (unsigned i = 0; i < controlled.controlled_by.size(); ++i) {
+      const auto position = controlled.controlled_by[i];
+      const auto value = (controlled.cmask >> i) & 1;
+      if (position < zones_.tile_qubits) {
+        gate.control_values |= value << gate.controls.size();
+        gate.controls.push_back(position);
+      } else {
+        const auto bit = uint64_t{1} << (position - zones_.tile_qubits);
+        gate.tile_control_mask |= bit;
+        if (value) gate.tile_control_values |= bit;
+      }
+    }
+    return gate;
+  }
+
+  const typename Fuser::Parameter& param_;
   const QubitZones& zones_;
   const PendingGateList<FP>& pending_gates_;
 };
