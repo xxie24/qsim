@@ -95,6 +95,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -390,20 +391,23 @@ class ConeGateBatchPlanner {
   QubitMask SelectPackedTile(
       const FeasibleCones& cones, const std::vector<ScoredTile>& ranked,
       const TileConstraints& constraints) const {
-    const unsigned limit = std::min<unsigned>(
-        std::max<unsigned>(1u, max_lookahead_seeds_), ranked.size());
+    // Always try the top seed, even when the lookahead budget is zero.
+    const auto seed_count =
+        std::clamp<std::size_t>(max_lookahead_seeds_, 1, ranked.size());
 
-    // Keep the best unpacked seed in case extra swaps outweigh added work.
+    // Packing can add more swap cost than useful work.
     ScoredTile best = ranked.front();
-    for (unsigned i = 0; i < limit; ++i) {
-      const auto& seed = ranked[i];
-      const auto tile = PackTile(seed.mask, ranked, constraints);
+    for (std::size_t i = 0; i < seed_count; ++i) {
+      const QubitMask seed = ranked[i].mask;
+      const QubitMask packed = PackTile(seed, ranked, constraints);
+
+      // The best unpacked seed already beats or ties every unchanged seed.
+      if (packed == seed) continue;
+
+      const auto eval = EvaluateTile(cones, packed);
       const double score =
-          tile == seed.mask
-              ? seed.score
-              : TileScoring::Score(EvaluateTile(cones, tile),
-                                   constraints.NumSwaps(tile));
-      if (score > best.score) best = {score, tile};
+          TileScoring::Score(eval, constraints.NumSwaps(packed));
+      if (score > best.score) best = {score, packed};
     }
     return best.mask;
   }
