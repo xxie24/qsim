@@ -115,7 +115,7 @@ struct TilePartition {
 //     worker configured via Configure(num_threads, thread_id) and synced by a
 //     lightweight `omp barrier` between gates.
 struct TileFor {
-  explicit TileFor(unsigned num_threads) { (void)num_threads; }
+  explicit TileFor(unsigned) {}
 
   static void Configure(unsigned num_threads, unsigned thread_id) {
     num_threads_ = num_threads;
@@ -189,7 +189,7 @@ class CpuGateBatchBackend {
         active_threads_(
             gate_batch_internal::ClampToPhysicalCores(param.num_threads)),
         min_tile_qubits_(
-            std::min(MinTileQubits(param.max_fused_size), num_qubits)),
+            std::min(kLaneQubits + param.max_fused_size, num_qubits)),
         partition_(
             num_qubits, param.tile_qubits, active_threads_, kDefaultTileQubits),
         state_data_(state.get()),
@@ -247,10 +247,6 @@ class CpuGateBatchBackend {
 
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
-
-  static unsigned MinTileQubits(unsigned max_fused_size) {
-    return kLaneQubits + max_fused_size;
-  }
 
   // External controls are constant throughout a tile. Internal controls are
   // handled by the simulator without expanding the target matrix.
