@@ -478,7 +478,7 @@ class GateBatchRunner {
     const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
       return planner.PlanNextGateBatch();
     });
-    if (plan.NumGates() == 0) {
+    if (plan.gate_indices.empty()) {
       IO::errorf(
           "qsim_gate_batch: a gate does not fit the remap slots "
           "of %u tile qubits; use a larger tile_qubits.\n",
@@ -487,7 +487,7 @@ class GateBatchRunner {
     }
 
     MoveQubitsIntoZone(
-        plan.TargetMask(), zones_.lane_qubits, zones_.tile_qubits);
+        plan.target_mask, zones_.lane_qubits, zones_.tile_qubits);
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
@@ -496,7 +496,7 @@ class GateBatchRunner {
           return BuildExecutableGates(batch_gates);
         });
     if (!executable_gates) return false;
-    pending_gates.MarkApplied(plan.PendingGateIndices());
+    pending_gates.MarkApplied(plan.gate_indices);
 
     ExecuteFusedGates(*executable_gates);
     ++simulation_stats_.num_gate_batches;
@@ -549,12 +549,12 @@ class GateBatchRunner {
   std::vector<MappedGate> BuildBatchGates(
       const GateBatchPlan& plan, const PendingGateList& pending_gates) const {
     std::vector<MappedGate> batch_gates;
-    batch_gates.reserve(plan.NumGates());
+    batch_gates.reserve(plan.gate_indices.size());
 
     // Gates sharing any target or control retain their order. Independent
     // gates share layers so the fuser can combine them.
     std::vector<unsigned> next_time(zones_.num_qubits, 0);
-    for (std::size_t idx : plan.PendingGateIndices()) {
+    for (std::size_t idx : plan.gate_indices) {
       const auto& gate = pending_gates[idx];
       unsigned time = 0;
       gate_batch_internal::ForEachQubit(gate.all_mask, [&](unsigned q) {

@@ -95,25 +95,14 @@ struct QubitZones {
 };
 
 // A batch of gates from the pending list, in execution order.
-class GateBatchPlan {
- public:
-  void AddGate(std::size_t pending_index, QubitMask targets) {
-    pending_gate_indices_.push_back(pending_index);
-    target_mask_ |= targets;
+struct GateBatchPlan {
+  std::vector<std::size_t> gate_indices;
+  QubitMask target_mask = 0;  // Union of the gates' logical targets.
+
+  void AddGate(std::size_t index, QubitMask targets) {
+    gate_indices.push_back(index);
+    target_mask |= targets;
   }
-
-  std::size_t NumGates() const { return pending_gate_indices_.size(); }
-
-  const std::vector<std::size_t>& PendingGateIndices() const {
-    return pending_gate_indices_;
-  }
-
-  // Indexed by logical qubit. Each marked target must fit in the tile.
-  QubitMask TargetMask() const { return target_mask_; }
-
- private:
-  std::vector<std::size_t> pending_gate_indices_;
-  QubitMask target_mask_ = 0;
 };
 
 // Gate in physical qubit order, ready for the backend to apply to a tile.

@@ -63,7 +63,7 @@ class LookaheadGateBatchPlanner {
       if (!TryAdmitQubits(gate->TargetQubits(), seed)) continue;
       auto plan = BuildCandidatePlan(seed);
       const double score = Score(plan);
-      if (best_plan.NumGates() == 0 || score > best_score) {
+      if (best_plan.gate_indices.empty() || score > best_score) {
         best_score = score;
         best_plan = std::move(plan);
       }
@@ -172,12 +172,12 @@ class LookaheadGateBatchPlanner {
     const unsigned num_swaps = CountSwapsNeeded(plan);
     const double swap_cost =
         num_swaps == 0 ? 0.0 : kSwapPassCost + kSwapPairCost * num_swaps;
-    return plan.NumGates() - swap_cost;
+    return plan.gate_indices.size() - swap_cost;
   }
 
   unsigned CountSwapsNeeded(const GateBatchPlan& plan) const {
     unsigned count = 0;
-    ForEachQubit(plan.TargetMask(), [&](unsigned q) {
+    ForEachQubit(plan.target_mask, [&](unsigned q) {
       if (layout_.PhysicalPositionOf(q) >= zones_.tile_qubits) ++count;
     });
     return count;
