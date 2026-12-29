@@ -570,7 +570,7 @@ cc_library(
         "gate_batch.h",
         "gate_batch_backend_cpu.h",
         "gate_batch_planner.h",
-        "gate_batch_mapping.h",
+        "gate_batch_builder.h",
         "gate_batch_runner.h",
         "qubit_layout.h",
         "qubit_swap.h",

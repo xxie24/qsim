@@ -68,7 +68,7 @@
 #include "gate.h"
 #include "gate_batch.h"
 #include "gate_batch_planner.h"
-#include "gate_batch_mapping.h"
+#include "gate_batch_builder.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 #include "util.h"
@@ -233,9 +233,8 @@ class GateBatchRunner {
   }
 
  private:
-  // Gate qubit indices have been mapped through QubitLayout to physical bit
-  // positions.
-  using MappedGate = gate_batch_internal::MappedGate<fp_type>;
+  using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type>;
+  using MappedGate = typename GateBatchBuilder::MappedGate;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
   using GateBatchPlan = gate_batch_internal::GateBatchPlan;
@@ -410,7 +409,7 @@ class GateBatchRunner {
     mapped_gates.reserve(pending_gates.Size());
     for (const auto* gate = pending_gates.NextPending(); gate != nullptr;
          gate = pending_gates.NextPending(gate)) {
-      mapped_gates.push_back(MakeMappedGate(*gate, layout_, gate->gate->time));
+      mapped_gates.push_back(GateBatchBuilder::MapGate(*gate, layout_, gate->gate->time));
       indices.push_back(gate->index);
     }
 
@@ -490,8 +489,8 @@ class GateBatchRunner {
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
-          const auto batch_gates =
-              BuildBatchGates(plan, pending_gates);
+          const GateBatchBuilder builder(zones_, pending_gates);
+          const auto batch_gates = builder.MapBatch(plan, layout_);
           return BuildExecutableGates(batch_gates);
         });
     if (!executable_gates) return false;
@@ -543,31 +542,6 @@ class GateBatchRunner {
       ApplySwapsToState(swaps);
       ++simulation_stats_.num_restore_passes;
     }
-  }
-
-  std::vector<MappedGate> BuildBatchGates(
-      const GateBatchPlan& plan, const PendingGateList& pending_gates) const {
-    std::vector<MappedGate> batch_gates;
-    batch_gates.reserve(plan.gate_indices.size());
-
-    // Gates sharing any target or control retain their order. Independent
-    // gates share layers so the fuser can combine them.
-    std::vector<unsigned> next_time(zones_.num_qubits, 0);
-    for (std::size_t idx : plan.gate_indices) {
-      const auto& gate = pending_gates[idx];
-      unsigned time = 0;
-      gate_batch_internal::ForEachQubit(gate.all_mask, [&](unsigned q) {
-        time = std::max(time, next_time[q]);
-      });
-      gate_batch_internal::ForEachQubit(
-          gate.all_mask, [&](unsigned q) { next_time[q] = time + 1; });
-      batch_gates.push_back(MakeMappedGate(gate, layout_, time));
-    }
-    std::stable_sort(batch_gates.begin(), batch_gates.end(),
-                     [](const auto& a, const auto& b) {
-                       return OpTime(a) < OpTime(b);
-                     });
-    return batch_gates;
   }
 
   std::optional<std::vector<ExecutableGate>> BuildExecutableGates(
