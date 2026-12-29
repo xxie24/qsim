@@ -58,6 +58,14 @@ TEST(PendingGateListTest, ControlsParticipateInTimeOrdering) {
   EXPECT_EQ(std::get<CircuitError>(result), CircuitError::kQubitTimeOrder);
 }
 
+TEST(PendingGateListTest, TimeErrorsTakePrecedenceOverGateWidth) {
+  const TestCircuit circuit{
+      3, {GateCZ<float>::Create(0, 0, 1), GateHd<float>::Create(1, 3)}};
+  auto result = Gates::FromCircuit(circuit, 1, 1);
+  ASSERT_TRUE(std::holds_alternative<CircuitError>(result));
+  EXPECT_EQ(std::get<CircuitError>(result), CircuitError::kQubitOutOfRange);
+}
+
 TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
   const TestCircuit circuit{
       3,

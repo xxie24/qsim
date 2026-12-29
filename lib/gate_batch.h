@@ -282,17 +282,40 @@ class PendingGateList {
       const std::vector<unsigned>& times_to_measure_at = {},
       GateBatchStats* stats = nullptr) {
     const ScopedTimer timer(stats ? &stats->prepare_seconds : nullptr);
-    const auto error =
-        ValidateCircuitTimeSteps(circuit, times_to_measure_at);
-    if (error != CircuitError::kOk) return error;
+    if (!std::is_sorted(
+            times_to_measure_at.begin(), times_to_measure_at.end())) {
+      return CircuitError::kUnsortedMeasureTimes;
+    }
 
     PendingGateList list;
     list.gates_.reserve(circuit.ops.size());
-    for (const auto& operation : circuit.ops) {
+    TimeOrder order(circuit.num_qubits, times_to_measure_at);
+    auto gate_error = CircuitError::kOk;
+    for (const auto& op : circuit.ops) {
+      const auto* measurement = OpGetAlternative<Measurement>(op);
+      const auto* controlled = OpGetAlternative<ControlledGate<FP>>(op);
       const auto error =
-          list.AddOp(operation, max_gate_qubits, max_controlled_gate_qubits);
+          order.Record(OpBaseOperation(op), controlled, measurement);
       if (error != CircuitError::kOk) return error;
+
+      // Time-order errors take precedence over unsupported gates. Continue
+      // validating the remaining operations after the first gate error.
+      if (gate_error != CircuitError::kOk) continue;
+      if (measurement) {
+        list.AddMeasurement(*measurement);
+      } else if (controlled) {
+        gate_error = list.AddGate(
+            *controlled, max_controlled_gate_qubits,
+            CircuitError::kTooManyControlledTargets);
+      } else if (const auto* gate = OpGetAlternative<Gate<FP>>(op)) {
+        gate_error =
+            list.AddGate(*gate, max_gate_qubits, CircuitError::kTooManyTargets);
+      } else {
+        gate_error = CircuitError::kUnsupportedOperation;
+      }
     }
+    if (gate_error != CircuitError::kOk) return gate_error;
+
     list.OrderGatesByTimeStep();
     list.gate_end_ = list.gates_.size();
     list.applied_.assign(list.gates_.size(), 0);
@@ -309,12 +332,7 @@ class PendingGateList {
 
   // Exclusive end index of gates at or before `time_step`.
   std::size_t GateEndAtOrBefore(unsigned time_step) const {
-    std::size_t gate_end = first_pending_;
-    while (gate_end < gates_.size() &&
-           gates_[gate_end].gate->time <= time_step) {
-      ++gate_end;
-    }
-    return gate_end;
+    return AdvanceGateEnd(first_pending_, time_step);
   }
 
   // Every pending-gate traversal, including planner seeds and lookahead, stops
@@ -349,102 +367,56 @@ class PendingGateList {
   }
 
  private:
-  // True if sorted contains any item in [low, high].
-  static bool HasItemInRange(
-      const std::vector<unsigned>& sorted, unsigned low, unsigned high) {
-    const auto it = std::lower_bound(sorted.begin(), sorted.end(), low);
-    return it != sorted.end() && *it <= high;
-  }
+  // Check the original circuit order before sorting or remapping any gates.
+  struct TimeOrder {
+    TimeOrder(unsigned num_qubits, const std::vector<unsigned>& callbacks)
+        : last_time(num_qubits), callbacks(callbacks) {}
 
-  static CircuitError RecordQubitTimeSteps(
-      const Qubits& qubits, unsigned time_step,
-      std::vector<std::optional<unsigned>>& last_time_steps) {
-    for (unsigned q : qubits) {
-      if (q >= last_time_steps.size()) return CircuitError::kQubitOutOfRange;
-      if (last_time_steps[q] && time_step <= *last_time_steps[q]) {
-        return CircuitError::kQubitTimeOrder;
-      }
-      last_time_steps[q] = time_step;
-    }
-    return CircuitError::kOk;
-  }
-
-  template <typename Operation>
-  static CircuitError RecordOpQubitTimeSteps(
-      const Operation& operation, unsigned time_step,
-      std::vector<std::optional<unsigned>>& last_time_steps) {
-    const auto error =
-        RecordQubitTimeSteps(OpQubits(operation), time_step, last_time_steps);
-    if (error != CircuitError::kOk) return error;
-    if (const auto* controlled =
-            OpGetAlternative<ControlledGate<FP>>(operation)) {
-      return RecordQubitTimeSteps(
-          controlled->controlled_by, time_step, last_time_steps);
-    }
-    return CircuitError::kOk;
-  }
-
-  template <typename Circuit>
-  static CircuitError ValidateCircuitTimeSteps(
-      const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at) {
-    // Caller-supplied callback timesteps must be non-decreasing for binary
-    // search and forward execution.
-    if (!std::is_sorted(times_to_measure_at.begin(), times_to_measure_at.end())) {
-      return CircuitError::kUnsortedMeasureTimes;
-    }
-    std::vector<std::optional<unsigned>> last_time_steps(circuit.num_qubits);
-    unsigned max_time_step = 0;
-    unsigned last_measurement_time = 0;
-
-    for (const auto& operation : circuit.ops) {
-      const auto time_step = OpTime(operation);
-      // Each qubit's operations must be in bounds, distinct within the op, and
-      // strictly increasing in time (including control qubits).
-      const auto error =
-          RecordOpQubitTimeSteps(operation, time_step, last_time_steps);
+    CircuitError Record(
+        const BaseOperation& op, const ControlledGate<FP>* controlled,
+        const Measurement* measurement) {
+      auto error = RecordQubits(op.qubits, op.time);
       if (error != CircuitError::kOk) return error;
+      if (controlled) {
+        error = RecordQubits(controlled->controlled_by, op.time);
+        if (error != CircuitError::kOk) return error;
+      }
 
-      // Disjoint qubits may step backward in time, except across a prior
-      // measurement or a times_to_measure_at callback window.
-      if (time_step < last_measurement_time) {
-        return CircuitError::kCrossesMeasurement;
-      }
-      if (time_step < max_time_step &&
-          HasItemInRange(times_to_measure_at, time_step, max_time_step)) {
-        return CircuitError::kCrossesMeasureTime;
-      }
-      // Measurements must be non-empty and cannot precede any earlier op.
-      if (const auto* measurement = OpGetAlternative<Measurement>(operation)) {
-        if (measurement->qubits.empty()) return CircuitError::kEmptyMeasurement;
-        if (time_step < max_time_step) {
-          return CircuitError::kMeasurementTimeOrder;
+      // Disjoint operations can step backward within a measurement window.
+      if (op.time < last_measurement) return CircuitError::kCrossesMeasurement;
+      if (op.time < max_time) {
+        // The fuser treats both endpoints as callback boundaries.
+        const auto it =
+            std::lower_bound(callbacks.begin(), callbacks.end(), op.time);
+        if (it != callbacks.end() && *it <= max_time) {
+          return CircuitError::kCrossesMeasureTime;
         }
-        last_measurement_time = time_step;
       }
-      max_time_step = std::max(max_time_step, time_step);
-    }
-    return CircuitError::kOk;
-  }
-
-  template <typename Operation>
-  CircuitError AddOp(
-      const Operation& operation, unsigned max_gate_qubits,
-      unsigned max_controlled_gate_qubits) {
-    if (const auto* measurement = OpGetAlternative<Measurement>(operation)) {
-      AddMeasurement(*measurement);
+      if (measurement) {
+        if (op.qubits.empty()) return CircuitError::kEmptyMeasurement;
+        if (op.time < max_time) return CircuitError::kMeasurementTimeOrder;
+        last_measurement = op.time;
+      }
+      max_time = std::max(max_time, op.time);
       return CircuitError::kOk;
     }
-    if (const auto* controlled =
-            OpGetAlternative<ControlledGate<FP>>(operation)) {
-      return AddGate(*controlled, max_controlled_gate_qubits,
-                     CircuitError::kTooManyControlledTargets);
+
+    CircuitError RecordQubits(const Qubits& qubits, unsigned time) {
+      for (unsigned q : qubits) {
+        if (q >= last_time.size()) return CircuitError::kQubitOutOfRange;
+        if (last_time[q] && time <= *last_time[q]) {
+          return CircuitError::kQubitTimeOrder;
+        }
+        last_time[q] = time;
+      }
+      return CircuitError::kOk;
     }
-    if (const auto* gate = OpGetAlternative<Gate<FP>>(operation)) {
-      return AddGate(*gate, max_gate_qubits, CircuitError::kTooManyTargets);
-    }
-    return CircuitError::kUnsupportedOperation;
-  }
+
+    std::vector<std::optional<unsigned>> last_time;
+    const std::vector<unsigned>& callbacks;
+    unsigned max_time = 0;
+    unsigned last_measurement = 0;
+  };
 
   // Validation guarantees measurements arrive in timestep order. Preserve
   // their qubit order when combining measurements at the same timestep.
@@ -467,6 +439,11 @@ class PendingGateList {
     return CircuitError::kOk;
   }
 
+  std::size_t AdvanceGateEnd(std::size_t end, unsigned time) const {
+    while (end < gates_.size() && gates_[end].gate->time <= time) ++end;
+    return end;
+  }
+
   void OrderGatesByTimeStep() {
     std::stable_sort(
         gates_.begin(), gates_.end(), [](const auto& a, const auto& b) {
@@ -475,8 +452,10 @@ class PendingGateList {
     for (std::size_t i = 0; i < gates_.size(); ++i) gates_[i].index = i;
     // Each boundary follows all gates in its timestep, including disjoint
     // gates originally listed after a measurement.
+    std::size_t end = 0;
     for (auto& boundary : measurement_boundaries_) {
-      boundary.gate_end = GateEndAtOrBefore(boundary.measurement.time);
+      end = AdvanceGateEnd(end, boundary.measurement.time);
+      boundary.gate_end = end;
     }
   }
 
