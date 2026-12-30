@@ -105,6 +105,99 @@
 namespace qsim {
 namespace gate_batch_internal {
 
+inline QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
+  QubitMask mask = 0;
+  for (unsigned p = 0; p < end; ++p) {
+    mask |= QubitMask{1} << layout.LogicalQubitAt(p);
+  }
+  return mask;
+}
+
+// Fixed SIMD lanes occupy tile positions even when no gate targets them.
+struct TileConstraints {
+  TileConstraints(const QubitZones& zones, const QubitLayout& layout)
+      : tile_qubits(zones.tile_qubits),
+        lanes(QubitsBelow(layout, std::min(zones.lane_qubits, tile_qubits))) {}
+
+  unsigned tile_qubits;
+  QubitMask lanes;
+
+  bool Fits(QubitMask targets) const {
+    return PopCount(targets | lanes) <= tile_qubits;
+  }
+};
+
+// Accumulate the target dependencies of pending gates in circuit order.
+class ConeHistory {
+ public:
+  template <typename FP>
+  QubitMask Advance(const PendingGate<FP>& gate) {
+    // Gather dependencies from every wire touched by the gate.
+    QubitMask cone = gate.target_mask;
+    ForEachQubit(gate.all_mask, [&](unsigned q) {
+      cone |= wires_[q].RequiredTargets(gate.is_diagonal);
+    });
+    // Each wire inherits the complete cone, including dependencies
+    // gathered from the other wires.
+    ForEachQubit(gate.all_mask, [&](unsigned q) {
+      wires_[q].Record(cone, gate.is_diagonal);
+    });
+    return cone;
+  }
+
+ private:
+  // On one wire, a diagonal gate can pass the diagonal gates since the
+  // last non-diagonal gate. A non-diagonal gate must wait for both histories.
+  struct QubitHistory {
+    QubitMask non_diagonal = 0;
+    QubitMask diagonal = 0;
+
+    QubitMask RequiredTargets(bool is_diagonal) const {
+      return is_diagonal ? non_diagonal : non_diagonal | diagonal;
+    }
+
+    void Record(QubitMask cone, bool is_diagonal) {
+      if (is_diagonal) {
+        diagonal |= cone;
+      } else {
+        // The new cone already includes all earlier diagonal requirements.
+        non_diagonal = cone;
+        diagonal = 0;
+      }
+    }
+  };
+
+  static constexpr unsigned kMaxBitmaskQubits =
+      std::numeric_limits<QubitMask>::digits;
+
+  std::array<QubitHistory, kMaxBitmaskQubits> wires_{};
+};
+
+// A deferred gate blocks later gates on its targets and controls.
+// Diagonal gates can pass other deferred diagonal gates.
+class BlockedQubits {
+ public:
+  template <typename FP>
+  bool IsBlocked(const PendingGate<FP>& gate) const {
+    const QubitMask blocked =
+        gate.is_diagonal ? non_diagonal_ : (non_diagonal_ | diagonal_);
+    return (gate.all_mask & blocked) != 0;
+  }
+
+  template <typename FP>
+  void MarkBlocked(const PendingGate<FP>& gate) {
+    if (gate.is_diagonal) {
+      diagonal_ |= gate.all_mask;
+    } else {
+      non_diagonal_ |= gate.all_mask;
+    }
+  }
+
+ private:
+  QubitMask non_diagonal_ = 0;
+  QubitMask diagonal_ = 0;
+};
+
 // Plans one tile batch by computing each pending gate's backward causal cone,
 // keeping maximal cones that fit the remap slots, packing remaining free slots
 // with compatible cones, and selecting the highest-scoring tile.
@@ -133,78 +226,12 @@ class GateBatchPlanner {
   }
 
  private:
-  static constexpr unsigned kMaxBitmaskQubits =
-      std::numeric_limits<QubitMask>::digits;
-
-  using PendingGate = typename PendingGateList::PendingGate;
-
-  static QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
-    QubitMask mask = 0;
-    for (unsigned p = 0; p < end; ++p) {
-      mask |= QubitMask{1} << layout.LogicalQubitAt(p);
-    }
-    return mask;
-  }
-
-  // Fixed SIMD lanes occupy tile positions even when no gate targets them.
-  struct TileConstraints {
-    TileConstraints(const QubitZones& zones, const QubitLayout& layout)
-        : tile_qubits(zones.tile_qubits),
-          lanes(QubitsBelow(layout, std::min(zones.lane_qubits, tile_qubits))) {}
-
-    unsigned tile_qubits;
-    QubitMask lanes;
-
-    bool Fits(QubitMask targets) const {
-      return PopCount(targets | lanes) <= tile_qubits;
-    }
-  };
-
   struct ScoredTile {
     double score;
     QubitMask mask;
 
     bool operator>(const ScoredTile& other) const {
       return score > other.score;
-    }
-  };
-
-  // On one wire, a diagonal gate can pass the diagonal gates since the
-  // last non-diagonal gate. A non-diagonal gate must wait for both histories.
-  struct QubitHistory {
-    QubitMask non_diagonal = 0;
-    QubitMask diagonal = 0;
-
-    QubitMask RequiredTargets(bool is_diagonal) const {
-      return is_diagonal ? non_diagonal : non_diagonal | diagonal;
-    }
-
-    void Record(QubitMask cone, bool is_diagonal) {
-      if (is_diagonal) {
-        diagonal |= cone;
-      } else {
-        // The new cone already includes all earlier diagonal requirements.
-        non_diagonal = cone;
-        diagonal = 0;
-      }
-    }
-  };
-
-  struct ConeHistory {
-    std::array<QubitHistory, kMaxBitmaskQubits> wires{};
-
-    QubitMask Advance(const PendingGate& gate) {
-      // Gather dependencies from every wire touched by the gate.
-      QubitMask cone = gate.target_mask;
-      ForEachQubit(gate.all_mask, [&](unsigned q) {
-        cone |= wires[q].RequiredTargets(gate.is_diagonal);
-      });
-      // Each wire inherits the complete cone, including dependencies
-      // gathered from the other wires.
-      ForEachQubit(gate.all_mask, [&](unsigned q) {
-        wires[q].Record(cone, gate.is_diagonal);
-      });
-      return cone;
     }
   };
 
@@ -259,27 +286,6 @@ class GateBatchPlanner {
     }
     return maximal;
   }
-
-  // A deferred gate blocks later gates on its targets and controls.
-  // Diagonal gates can pass other deferred diagonal gates.
-  struct BlockedQubits {
-    QubitMask non_diagonal = 0;
-    QubitMask diagonal = 0;
-
-    bool IsBlocked(const PendingGate& gate) const {
-      const QubitMask blocked =
-          gate.is_diagonal ? non_diagonal : (non_diagonal | diagonal);
-      return (gate.all_mask & blocked) != 0;
-    }
-
-    void MarkBlocked(const PendingGate& gate) {
-      if (gate.is_diagonal) {
-        diagonal |= gate.all_mask;
-      } else {
-        non_diagonal |= gate.all_mask;
-      }
-    }
-  };
 
   static constexpr double kGateWeight = 0.25;
   static constexpr double kMultiTargetBonus = 4.0;
