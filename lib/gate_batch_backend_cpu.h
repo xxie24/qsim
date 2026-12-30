@@ -43,16 +43,6 @@ namespace qsim {
 
 namespace gate_batch_internal {
 
-#ifdef _OPENMP
-inline constexpr bool kHasOpenMP = true;
-inline unsigned ParallelThreadCount() { return omp_get_num_threads(); }
-inline unsigned ParallelThreadId() { return omp_get_thread_num(); }
-#else
-inline constexpr bool kHasOpenMP = false;
-inline unsigned ParallelThreadCount() { return 1; }
-inline unsigned ParallelThreadId() { return 0; }
-#endif
-
 inline unsigned OnlineProcessors() {
 #if defined(_SC_NPROCESSORS_ONLN)
   const long count = sysconf(_SC_NPROCESSORS_ONLN);
@@ -64,42 +54,26 @@ inline unsigned OnlineProcessors() {
 // Running two SMT threads on the same physical core across independent tiles
 // doubles the per-core working set and causes L2 cache thrashing. Clamp the
 // active worker count to the physical core count when SMT is enabled.
-inline unsigned ClampToPhysicalCores(unsigned num_threads) {
+inline unsigned ActiveThreadCount(unsigned num_threads) {
   if (num_threads <= 1) return num_threads;
+#if defined(_OPENMP) && _OPENMP >= 200805
+  // State-space loops divide work by the requested worker count.
+  num_threads = std::min(num_threads, unsigned(omp_get_thread_limit()));
+#endif
   unsigned smt = 0;
   std::ifstream("/sys/devices/system/cpu/smt/active") >> smt;
-  const unsigned phy_core_cnt = std::max(1u, OnlineProcessors() >> (smt != 0));
-  return std::min(num_threads, phy_core_cnt);
+  const unsigned threads_per_core = smt ? 2 : 1;
+  const unsigned cores = std::max(1u, OnlineProcessors() / threads_per_core);
+  return std::min(num_threads, cores);
 }
 
 template <typename StateSpace>
 struct TilePartition {
-  TilePartition(
-      unsigned state_qubits, std::optional<unsigned> requested_tile_qubits,
-      unsigned num_threads, unsigned default_tile_qubits)
+  TilePartition(unsigned state_qubits, unsigned tile_width)
       : num_state_qubits(state_qubits),
-        tile_qubits(ChooseTileQubits(
-            state_qubits, requested_tile_qubits, num_threads,
-            default_tile_qubits)),
-        scalars_per_tile(StateSpace::MinSize(tile_qubits)),
-        num_tiles(int64_t{1} << (state_qubits - tile_qubits)) {}
-
-  // A requested size is used as given. Otherwise the state is split into
-  // default-size tiles only if there are at least as many tiles as threads:
-  // each tile runs on one thread, whereas a single tile is shared by all
-  // threads.
-  static unsigned ChooseTileQubits(
-      unsigned state_qubits, std::optional<unsigned> requested_tile_qubits,
-      unsigned num_threads, unsigned default_tile_qubits) {
-    if (requested_tile_qubits) {
-      return std::min(*requested_tile_qubits, state_qubits);
-    }
-    if (state_qubits <= default_tile_qubits) return state_qubits;
-
-    const auto num_default_tiles = uint64_t{1}
-                                   << (state_qubits - default_tile_qubits);
-    return num_default_tiles < num_threads ? state_qubits : default_tile_qubits;
-  }
+        tile_qubits(tile_width),
+        scalars_per_tile(StateSpace::MinSize(tile_width)),
+        num_tiles(int64_t{1} << (state_qubits - tile_width)) {}
 
   unsigned num_state_qubits;
   unsigned tile_qubits;
@@ -107,42 +81,28 @@ struct TilePartition {
   int64_t num_tiles;
 };
 
-// Loop policy injected into the simulator via ReplaceFor so the backend
-// controls OpenMP threading outside ApplyGate instead of spawning a parallel
-// region per gate:
-//   - Multi-tile: an outer `omp parallel for` assigns whole tiles to threads,
-//     each configured with Configure(1, 0).
-//   - Single-tile: one `omp parallel` region spans the whole batch, with each
-//     worker configured via Configure(num_threads, thread_id) and synced by a
-//     lightweight `omp barrier` between gates.
+// One worker owns a whole tile unless the team shares a single tile.
+// In that case each worker runs its slice of every gate's amplitude loop.
 struct TileFor {
-  explicit TileFor(unsigned) {}
-
-  static void Configure(unsigned num_threads, unsigned thread_id) {
-    num_threads_ = num_threads;
-    thread_id_ = thread_id;
-  }
+  explicit TileFor(unsigned num_threads, unsigned thread_id = 0)
+      : num_threads_(num_threads), thread_id_(thread_id) {}
 
   template <typename Function, typename... Args>
-  static void Run(uint64_t size, Function&& func, Args&&... args) {
-    const auto num_threads = num_threads_;
-    if (num_threads <= 1) {
-      for (uint64_t i = 0; i < size; ++i) {
-        func(1, 0, i, args...);
-      }
-      return;
+  void Run(uint64_t size, Function&& func, Args&&... args) const {
+    uint64_t begin = 0;
+    uint64_t end = size;
+    if (num_threads_ > 1) {
+      begin = size * thread_id_ / num_threads_;
+      end = size * (thread_id_ + 1) / num_threads_;
     }
-    const auto thread_id = thread_id_;
-    const auto begin = size * thread_id / num_threads;
-    const auto end = size * (thread_id + 1) / num_threads;
     for (uint64_t i = begin; i < end; ++i) {
-      func(num_threads, thread_id, i, args...);
+      func(num_threads_, thread_id_, i, args...);
     }
   }
 
  private:
-  inline static thread_local unsigned num_threads_ = 1;
-  inline static thread_local unsigned thread_id_ = 0;
+  const unsigned num_threads_;
+  const unsigned thread_id_;
 };
 
 template <typename Simulator, typename NewFor>
@@ -179,8 +139,7 @@ class CpuGateBatchBackend {
 
   template <typename RunnerParameter>
   static StateSpace CreateStateSpace(const RunnerParameter& param) {
-    return StateSpace(
-        gate_batch_internal::ClampToPhysicalCores(param.num_threads));
+    return StateSpace(gate_batch_internal::ActiveThreadCount(param.num_threads));
   }
 
   template <typename RunnerParameter>
@@ -190,13 +149,12 @@ class CpuGateBatchBackend {
       : stats_(stats),
         verbosity_(param.verbosity),
         active_threads_(
-            gate_batch_internal::ClampToPhysicalCores(param.num_threads)),
+            gate_batch_internal::ActiveThreadCount(param.num_threads)),
         min_tile_qubits_(
             std::min(kLaneQubits + param.max_fused_size, num_qubits)),
-        partition_(
-            num_qubits, param.tile_qubits, active_threads_, kDefaultTileQubits),
-        state_data_(state.get()),
-        tile_sim_(1) {
+        partition_(ChoosePartition(num_qubits, param.tile_qubits,
+                                   active_threads_)),
+        state_data_(state.get()) {
     LogThreadClamp(param.num_threads);
   }
 
@@ -263,6 +221,18 @@ class CpuGateBatchBackend {
   using TilePartition = gate_batch_internal::TilePartition<StateSpace>;
   using Stats = gate_batch_internal::GateBatchStats;
 
+  static TilePartition ChoosePartition(
+      unsigned num_qubits, std::optional<unsigned> requested,
+      unsigned num_threads) {
+    if (requested) return {num_qubits, std::min(*requested, num_qubits)};
+
+    // Share one tile if default-sized tiles would leave workers idle.
+    const unsigned width = std::min(num_qubits, kDefaultTileQubits);
+    const TilePartition partition(num_qubits, width);
+    if (partition.num_tiles < num_threads) return {num_qubits, num_qubits};
+    return partition;
+  }
+
   auto TimeBackendWork(double Stats::*seconds) const {
     return gate_batch_internal::ScopedTimer(
         stats_ ? &(stats_->*seconds) : nullptr, verbosity_ > 1 ? this : nullptr);
@@ -271,51 +241,49 @@ class CpuGateBatchBackend {
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
 
-  void ExecuteGate(const ExecutableGate& gate, uint64_t tile,
-                   typename TileStateSpace::State& view) const {
+  static void ExecuteGate(
+      const TileSimulator& simulator, const ExecutableGate& gate,
+      uint64_t tile, typename TileStateSpace::State& view) {
     if (!gate.external_controls.SatisfiedBy(tile)) return;
 
     const auto& local = gate.local_controls;
     if (local.qubits.empty()) {
-      tile_sim_.ApplyGate(gate.qubits, gate.matrix.data(), view);
+      simulator.ApplyGate(gate.qubits, gate.matrix.data(), view);
     } else {
-      tile_sim_.ApplyControlledGate(
+      simulator.ApplyControlledGate(
           gate.qubits, local.qubits, local.values, gate.matrix.data(), view);
     }
   }
 
   void ExecuteGatesOnTile(
-      const std::vector<ExecutableGate>& gates, int64_t tile) const {
-    gate_batch_internal::TileFor::Configure(1, 0);
-    auto* tile_data = state_data_ + tile * partition_.scalars_per_tile;
-    auto tile_view = TileStateSpace::Create(tile_data, partition_.tile_qubits);
-    const auto tile_bits = static_cast<uint64_t>(tile);
-
-    for (const ExecutableGate& gate : gates) {
-      ExecuteGate(gate, tile_bits, tile_view);
+      const std::vector<ExecutableGate>& gates, uint64_t tile) const {
+    const TileSimulator simulator(1);
+    auto* data = state_data_ + tile * partition_.scalars_per_tile;
+    auto view = TileStateSpace::Create(data, partition_.tile_qubits);
+    for (const auto& gate : gates) {
+      ExecuteGate(simulator, gate, tile, view);
     }
   }
 
   void ExecuteSingleTileBatch(const std::vector<ExecutableGate>& gates) const {
+#ifdef _OPENMP
     constexpr unsigned kMinParallelQubits = 14;
-    if (!gate_batch_internal::kHasOpenMP || active_threads_ <= 1 ||
-        partition_.tile_qubits < kMinParallelQubits) {
-      ExecuteGatesOnTile(gates, 0);
+    if (active_threads_ > 1 && partition_.tile_qubits >= kMinParallelQubits) {
+#pragma omp parallel num_threads(active_threads_)
+      {
+        const TileSimulator simulator(omp_get_num_threads(),
+                                      omp_get_thread_num());
+        auto view = TileStateSpace::Create(state_data_, partition_.tile_qubits);
+        for (const auto& gate : gates) {
+          ExecuteGate(simulator, gate, 0, view);
+          // The next gate can read amplitudes written by any worker.
+#pragma omp barrier
+        }
+      }
       return;
     }
-
-#pragma omp parallel num_threads(active_threads_)
-    {
-      gate_batch_internal::TileFor::Configure(
-          gate_batch_internal::ParallelThreadCount(),
-          gate_batch_internal::ParallelThreadId());
-      auto full_view =
-          TileStateSpace::Create(state_data_, partition_.tile_qubits);
-      for (const ExecutableGate& gate : gates) {
-        ExecuteGate(gate, 0, full_view);
-#pragma omp barrier
-      }
-    }
+#endif
+    ExecuteGatesOnTile(gates, 0);
   }
 
   void ExecuteIndependentTiles(const std::vector<ExecutableGate>& gates) const {
@@ -328,9 +296,8 @@ class CpuGateBatchBackend {
   void LogThreadClamp(unsigned requested_threads) const {
     if (verbosity_ == 0 || active_threads_ == requested_threads) return;
     IO::messagef(
-        "gate-batch runner: using %u of %u requested threads, one per physical "
-        "core. Two SMT threads of one core working on different tiles share "
-        "that core's cache and defeat tile locality.\n",
+        "gate-batch runner: using %u of %u requested threads "
+        "(physical core and OpenMP limits).\n",
         active_threads_, requested_threads);
   }
 
@@ -347,7 +314,6 @@ class CpuGateBatchBackend {
   const unsigned min_tile_qubits_;
   const TilePartition partition_;
   fp_type* const state_data_;
-  TileSimulator tile_sim_;
 };
 
 }  // namespace qsim

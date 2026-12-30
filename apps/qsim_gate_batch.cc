@@ -130,17 +130,8 @@ int main(int argc, char* argv[]) {
   }
 
   using Backend = CpuGateBatchBackend<IO, Simulator<For>>;
-  using StateSpace = Backend::StateSpace;
   using Fuser = MultiQubitGateFuser<IO>;
   using Runner = GateBatchRunner<IO, Fuser, Backend>;
-
-  StateSpace state_space(opt.num_threads);
-  Runner::QubitMappedState state(state_space.Create(circuit.num_qubits));
-  if (state_space.IsNull(state.state)) {
-    IO::errorf("not enough memory: is the number of qubits too large?\n");
-    return 1;
-  }
-  state_space.SetStateZero(state.state);
 
   Runner::Parameter param;
   param.max_fused_size = opt.max_fused_size;
@@ -149,6 +140,14 @@ int main(int argc, char* argv[]) {
   param.max_packing_seeds = opt.max_packing_seeds;
   param.num_threads = opt.num_threads;
   param.verbosity = opt.verbosity;
+
+  const auto state_space = Backend::CreateStateSpace(param);
+  Runner::QubitMappedState state(state_space.Create(circuit.num_qubits));
+  if (state_space.IsNull(state.state)) {
+    IO::errorf("not enough memory: is the number of qubits too large?\n");
+    return 1;
+  }
+  state_space.SetStateZero(state.state);
 
   if (Runner::Run(param, circuit, state)) {
     PrintAmplitudes(circuit.num_qubits, state_space, state);

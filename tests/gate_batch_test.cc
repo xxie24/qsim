@@ -22,6 +22,7 @@
 #include "../lib/fuser_mqubit.h"
 #include "../lib/gate.h"
 #include "../lib/gate_batch.h"
+#include "../lib/gate_batch_backend_cpu.h"
 #include "../lib/gate_batch_builder.h"
 #include "../lib/gates_qsim.h"
 #include "../lib/io.h"
@@ -31,6 +32,24 @@
 namespace qsim {
 namespace gate_batch_internal {
 namespace {
+
+TEST(TileForTest, WorkersCoverEachIterationExactlyOnce) {
+  for (unsigned size : {0, 2, 17}) {
+    for (unsigned workers : {1, 3, 4}) {
+      std::vector<unsigned> visits(size);
+      for (unsigned id = 0; id < workers; ++id) {
+        const TileFor worker(workers, id);
+        worker.Run(size, [&](unsigned count, unsigned index, uint64_t i) {
+          EXPECT_EQ(count, workers);
+          EXPECT_EQ(index, id);
+          ASSERT_LT(i, size);
+          ++visits[i];
+        });
+      }
+      EXPECT_EQ(visits, std::vector<unsigned>(size, 1));
+    }
+  }
+}
 
 template <typename FP>
 void CheckQubitSwaps() {
