@@ -22,10 +22,44 @@
 #include "../lib/gate.h"
 #include "../lib/gate_batch.h"
 #include "../lib/gates_qsim.h"
+#include "../lib/qubit_swap.h"
 
 namespace qsim {
 namespace gate_batch_internal {
 namespace {
+
+template <typename FP>
+void CheckQubitSwaps() {
+  constexpr unsigned num_qubits = 16;
+  constexpr unsigned simd_bits = 3;
+  constexpr unsigned element_size = 2 << simd_bits;
+  const std::vector<PositionSwap> swaps{
+      {12, 3}, {4, 13}, {5, 14}, {6, 15}, {7, 8}, {10, 11}};
+
+  // Include low bits that would be lost by narrowing double to float.
+  std::vector<FP> state(2 << num_qubits);
+  for (unsigned i = 0; i < state.size(); ++i) {
+    state[i] = FP(i) + FP(0x1p-30);
+  }
+  const auto original = state;
+  ApplyBitPairSwaps(state.data(), num_qubits, simd_bits, swaps, 2);
+
+  // Permute each SIMD group directly, independent of the matrix layout.
+  for (unsigned i = 0; i < state.size(); i += element_size) {
+    unsigned partner = i / 2;
+    for (auto [a, b] : swaps) {
+      if (((partner >> a) & 1) != ((partner >> b) & 1)) {
+        partner ^= (1u << a) | (1u << b);
+      }
+    }
+    for (unsigned j = 0; j < element_size; ++j) {
+      ASSERT_EQ(state[i + j], original[2 * partner + j]) << i + j;
+    }
+  }
+}
+
+TEST(QubitSwapTest, PreservesSinglePrecision) { CheckQubitSwaps<float>(); }
+TEST(QubitSwapTest, PreservesDoublePrecision) { CheckQubitSwaps<double>(); }
 
 using Gates = PendingGateList<float>;
 using TestCircuit =

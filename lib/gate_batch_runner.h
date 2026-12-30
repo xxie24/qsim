@@ -140,9 +140,6 @@ class GateBatchRunner {
   using MeasurementResult = typename StateSpace::MeasurementResult;
   using QubitMappedState = qsim::QubitMappedState<State>;
   using fp_type = typename GateBatchBackend::fp_type;
-  static_assert(
-      std::is_same_v<fp_type, float>,
-      "GateBatchRunner requires a float state space.");
   // GateBatchBuilder relies on the fuser wrapping every ordinary gate in
   // a FusedGate, as MultiQubitGateFuser does. The deprecated BasicGateFuser
   // passes 3+ qubit gates through unfused and has no max_fused_size.

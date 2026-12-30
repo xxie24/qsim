@@ -27,7 +27,7 @@
 //     row       matrix (O)     col      untouched low bits + SIMD bits
 //
 //   - Element_bits: SIMD lane bits plus any untouched bits below the lowest
-//     swapped position. Each element moves as one contiguous block of floats.
+//     swapped position. Each element moves as one contiguous block of scalars.
 //   - H_bits / L_bits: Paired swapped bits that select (row, col) inside one
 //     2^k x 2^k matrix (k = number of H/L pairs).
 //   - Outer_bits (O): Remaining bits above Element_bits that select which
@@ -36,7 +36,7 @@
 //
 // 2. Swapping H_bits and L_bits is a matrix transpose
 //
-// Example: 13 qubits, 3 SIMD bits (q0..q2), and swaps (4,11), (5,12).
+// Example (float): 13 qubits, 3 SIMD bits (q0..q2), swaps (4,11), (5,12).
 // Qubit q3 lies below the lowest swapped bit (q4), so it joins Element_bits:
 //
 //   Qubit      12 11 │ 10  9  8  7  6 │  5  4 │  3  │  2  1  0
@@ -154,6 +154,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -164,12 +165,12 @@ namespace qsim {
 namespace qubit_swap_internal {
 
 using Index = std::uint64_t;
-using FloatOffset = std::uint64_t;  // Added directly to float* state.
-using Position = unsigned;          // Qubit bit position in the state index.
+using ScalarOffset = std::uint64_t;  // Added directly to FP* state.
+using Position = unsigned;            // Qubit bit position in the state index.
 
 inline Index Pow2(std::size_t exponent) { return Index{1} << exponent; }
 
-constexpr Index kFloatsPerAmplitude = 2;
+constexpr Index kScalarsPerAmplitude = 2;
 // Target at least 4 chunks (2 mirrored pairs) per thread for load balance.
 constexpr Index kMinChunksPerThread = 4;
 static_assert(kMinChunksPerThread >= 2, "Chunk pairing requires >= 2 chunks.");
@@ -200,8 +201,8 @@ inline void NormalizeAndSortSwaps(std::vector<PositionSwap>& swaps) {
 // H and L qubit offsets within one matrix.
 struct HLQubits {
   struct Offset {
-    FloatOffset row = 0;
-    FloatOffset col = 0;
+    ScalarOffset row = 0;
+    ScalarOffset col = 0;
   };
 
   std::vector<Offset> offsets;  // Size == 2^(H/L pair count).
@@ -214,8 +215,8 @@ struct HLQubits {
       Index bits = i;
       for (auto [l, h] : pairs) {
         if (bits & 1) {
-          hl.offsets[i].row += kFloatsPerAmplitude * Pow2(h);
-          hl.offsets[i].col += kFloatsPerAmplitude * Pow2(l);
+          hl.offsets[i].row += kScalarsPerAmplitude * Pow2(h);
+          hl.offsets[i].col += kScalarsPerAmplitude * Pow2(l);
         }
         bits >>= 1;
       }
@@ -223,17 +224,17 @@ struct HLQubits {
     return hl;
   }
 
-  FloatOffset ElementOffset(Index row, Index col) const {
+  ScalarOffset ElementOffset(Index row, Index col) const {
     return offsets[row].row + offsets[col].col;
   }
 };
 
 // Outer (O) qubit positions and swaps that map matrix number O to (O, O').
 struct OuterQubits {
-  // Float offsets of matrices O and O'. They may be identical.
+  // Scalar offsets of matrices O and O'. They may be identical.
   struct OffsetPair {
-    FloatOffset offset;
-    FloatOffset partner_offset;
+    ScalarOffset offset;
+    ScalarOffset partner_offset;
   };
 
   std::vector<Position> positions;
@@ -247,7 +248,7 @@ struct OuterQubits {
   //   Position    q9  q8  q7  q6  q5  q4  q3 │ q2  q1  q0
   //   Field        H   O   H   O   L   O   L │    SIMD
   //   Amplitude    0   1   0   0   0   1   0 │  0   0   0  = 272
-  //   Offsets(5) converts amplitude index 272 to float offset 544.
+  //   Offsets(5) converts amplitude index 272 to scalar offset 544.
   static Index ScatterBits(
       Index index, const std::vector<Position>& bit_positions) {
     Index offset = 0;
@@ -274,7 +275,7 @@ struct OuterQubits {
   }
 
   // Place O in the amplitude index, leaving H and L zero. Apply the
-  // remaining swaps to get O' before converting both indices to floats.
+  // remaining swaps to get O' before converting both indices to scalar offsets.
   OffsetPair Offsets(Index o) const {
     const Index amplitude_index = ScatterBits(o, positions);
     Index partner_index = amplitude_index;
@@ -285,19 +286,20 @@ struct OuterQubits {
       if (lo_value != hi_value) partner_index ^= Pow2(lo) | Pow2(hi);
     }
     return {
-        kFloatsPerAmplitude * amplitude_index,
-        kFloatsPerAmplitude * partner_index};
+        kScalarsPerAmplitude * amplitude_index,
+        kScalarsPerAmplitude * partner_index};
   }
 };
 
 // Split normalized swaps, sorted by lower position, into matrix coordinates
 // (H/L) and swaps between matrices (O).
+template <typename FP>
 struct SwapPartition {
   std::vector<PositionSwap> hl_pairs;
   std::vector<PositionSwap> outer_swaps;
 
-  // Positions below bit 11 address amplitudes within a 16 KiB region.
-  static constexpr Position kLocalBits = 11;
+  // A 16 KiB region holds 2^11 float or 2^10 double complex amplitudes.
+  static constexpr Position kLocalBits = sizeof(FP) == 4 ? 11 : 10;
 
   static bool IsCrossing(PositionSwap pair) {
     return pair.pos_a < kLocalBits && pair.pos_b >= kLocalBits;
@@ -314,7 +316,9 @@ struct SwapPartition {
     // 16 rows for elements up to 64 B and 8 rows for larger
     // elements to reduce cache and TLB pressure. Additional
     // pairs are handled by the outer matrix permutation.
-    const unsigned max_pairs = element_bits <= 3 ? 4 : 3;
+    const Index element_bytes =
+        Pow2(element_bits) * kScalarsPerAmplitude * sizeof(FP);
+    const unsigned max_pairs = element_bytes <= 64 ? 4 : 3;
     const Index min_matrices = kMinChunksPerThread * num_threads;
 
     // Each H/L pair doubles the row and column counts of each matrix,
@@ -366,10 +370,11 @@ struct SwapPartition {
 struct MatrixLayout {
   using OffsetPair = OuterQubits::OffsetPair;
 
-  Index floats_per_element = 0;
+  Index scalars_per_element = 0;
   HLQubits hl;
   OuterQubits outer;
 
+  template <typename FP>
   static MatrixLayout Build(
       unsigned num_qubits, std::vector<PositionSwap> swaps,
       unsigned num_threads) {
@@ -377,10 +382,10 @@ struct MatrixLayout {
 
     // Every bit below the first swap stays inside the element.
     const Position element_bits = swaps.front().pos_a;
-    auto [hl_pairs, outer_swaps] = SwapPartition::Build(
+    auto [hl_pairs, outer_swaps] = SwapPartition<FP>::Build(
         num_qubits, element_bits, num_threads, swaps);
     return MatrixLayout{
-        kFloatsPerAmplitude * Pow2(element_bits),
+        kScalarsPerAmplitude * Pow2(element_bits),
         HLQubits::Build(hl_pairs),
         OuterQubits::Build(
             element_bits, num_qubits, hl_pairs, std::move(outer_swaps)),
@@ -393,29 +398,31 @@ struct MatrixLayout {
   OffsetPair MatrixOffsetPair(Index matrix_index) const {
     return outer.Offsets(matrix_index);
   }
-  FloatOffset ElementOffset(Index row, Index col) const {
+  ScalarOffset ElementOffset(Index row, Index col) const {
     return hl.ElementOffset(row, col);
   }
 };
 
 // A view of one matrix O. Its data and layout belong to the caller.
+template <typename FP>
 struct Matrix {
-  float* data;
+  FP* data;
   const MatrixLayout& layout;
 
   Index Dim() const { return layout.Dim(); }
-  Index FloatsPerElement() const { return layout.floats_per_element; }
+  Index ScalarsPerElement() const { return layout.scalars_per_element; }
 
   // Compare matrix views by position in state.
   bool operator==(const Matrix& other) const { return data == other.data; }
   bool operator<(const Matrix& other) const { return data < other.data; }
 
-  // Return the first float of the element at (row, col).
-  float* operator()(Index row, Index col) const {
+  // Return the first scalar of the element at (row, col).
+  FP* operator()(Index row, Index col) const {
     return data + layout.ElementOffset(row, col);
   }
 };
 
+template <typename FP>
 struct MatrixChunk;
 
 // Groups consecutive outer matrices into power-of-two chunks so first_o and
@@ -426,8 +433,9 @@ struct MatrixChunk;
 // individually: skipping reverse matrix pairs (m1 < m0) leaves front chunks
 // busier than back chunks, so pairing opposite ends balances schedule(static)
 // across threads without dynamic scheduling contention.
+template <typename FP>
 struct MatrixChunks {
-  float* state;
+  FP* state;
   const MatrixLayout& layout;
   // Signed for OpenMP loop compatibility on MSVC.
   std::int64_t chunk_count = 0;
@@ -449,7 +457,7 @@ struct MatrixChunks {
   }
 
   static MatrixChunks Build(
-      float* state, const MatrixLayout& layout, unsigned num_threads) {
+      FP* state, const MatrixLayout& layout, unsigned num_threads) {
     const Index matrix_count = layout.MatrixCount();
     const Index matrices_per_chunk =
         MatricesPerChunk(matrix_count, num_threads);
@@ -464,16 +472,19 @@ struct MatrixChunks {
   }
 
   std::int64_t ChunkPairCount() const { return chunk_count / 2; }
-  std::pair<MatrixChunk, MatrixChunk> ChunkPair(std::int64_t pair_index) const;
+  std::pair<MatrixChunk<FP>, MatrixChunk<FP>> ChunkPair(
+      std::int64_t pair_index) const;
 };
 
 // A view of one chunk inside MatrixChunks.
+template <typename FP>
 struct MatrixChunk {
-  float* first_data;
-  float* first_partner_data;
-  const MatrixChunks& chunks;
+  FP* first_data;
+  FP* first_partner_data;
+  const MatrixChunks<FP>& chunks;
 
-  static MatrixChunk At(const MatrixChunks& chunks, std::int64_t chunk_index) {
+  static MatrixChunk At(
+      const MatrixChunks<FP>& chunks, std::int64_t chunk_index) {
     const Index first_o = chunk_index * chunks.offsets.size();
     const auto first = chunks.layout.MatrixOffsetPair(first_o);
     return {
@@ -483,48 +494,52 @@ struct MatrixChunk {
 
   Index MatrixCount() const { return chunks.offsets.size(); }
 
-  std::pair<Matrix, Matrix> MatrixPair(Index i) const {
+  std::pair<Matrix<FP>, Matrix<FP>> MatrixPair(Index i) const {
     const auto [offset, partner_offset] = chunks.offsets[i];
-    const Matrix m0{first_data + offset, chunks.layout};
-    const Matrix m1{first_partner_data + partner_offset, chunks.layout};
+    const Matrix<FP> m0{first_data + offset, chunks.layout};
+    const Matrix<FP> m1{first_partner_data + partner_offset, chunks.layout};
     return {m0, m1};
   }
 };
 
-inline std::pair<MatrixChunk, MatrixChunk> MatrixChunks::ChunkPair(
+template <typename FP>
+inline std::pair<MatrixChunk<FP>, MatrixChunk<FP>> MatrixChunks<FP>::ChunkPair(
     std::int64_t pair_index) const {
-  const auto c0 = MatrixChunk::At(*this, pair_index);
-  const auto c1 = MatrixChunk::At(*this, chunk_count - 1 - pair_index);
+  const auto c0 = MatrixChunk<FP>::At(*this, pair_index);
+  const auto c1 = MatrixChunk<FP>::At(*this, chunk_count - 1 - pair_index);
   return {c0, c1};
 }
 
 // Each call exchanges distinct, non-overlapping elements. This guarantee
 // applies to the elements even when both belong to the same matrix.
+template <typename FP>
 inline void SwapElements(
-    float* __restrict__ a, float* __restrict__ b, Index floats_per_element) {
-  for (Index i = 0; i < floats_per_element; ++i) {
-    const float temp = a[i];
+    FP* __restrict__ a, FP* __restrict__ b, Index scalars_per_element) {
+  for (Index i = 0; i < scalars_per_element; ++i) {
+    const FP temp = a[i];
     a[i] = b[i];
     b[i] = temp;
   }
 }
 
 // Transpose the matrix pair in place: m0(row, col) <-> m1(col, row).
-inline void TransposeMatrixPair(Matrix m0, Matrix m1) {
+template <typename FP>
+inline void TransposeMatrixPair(Matrix<FP> m0, Matrix<FP> m1) {
   const Index dim = m0.Dim();
-  const Index floats_per_element = m0.FloatsPerElement();
+  const Index scalars_per_element = m0.ScalarsPerElement();
   const bool self_transpose = m0 == m1;
 
   for (Index row = 0; row < dim; ++row) {
     const Index first_col = self_transpose ? row + 1 : 0;
     for (Index col = first_col; col < dim; ++col) {
-      SwapElements(m0(row, col), m1(col, row), floats_per_element);
+      SwapElements(m0(row, col), m1(col, row), scalars_per_element);
     }
   }
 }
 
 // Transpose every unique matrix pair (m0 <= m1) in one chunk.
-inline void TransposeChunk(const MatrixChunk& chunk) {
+template <typename FP>
+inline void TransposeChunk(const MatrixChunk<FP>& chunk) {
   for (Index i = 0; i < chunk.MatrixCount(); ++i) {
     const auto [m0, m1] = chunk.MatrixPair(i);
     if (m1 < m0) continue;
@@ -536,15 +551,19 @@ inline void TransposeChunk(const MatrixChunk& chunk) {
 }  // namespace qubit_swap_internal
 
 // Swap disjoint pairs of bit positions outside SIMD in place.
+template <typename FP>
 inline void ApplyBitPairSwaps(
-    float* state, unsigned num_qubits, [[maybe_unused]] unsigned simd_bits,
+    FP* state, unsigned num_qubits, [[maybe_unused]] unsigned simd_bits,
     const std::vector<PositionSwap>& swaps, unsigned num_threads) {
   using namespace qubit_swap_internal;
+  static_assert(std::is_same_v<FP, float> || std::is_same_v<FP, double>,
+                "Qubit swaps require float or double state data.");
   if (swaps.empty()) return;
   assert(ValidSwapPairs(num_qubits, simd_bits, swaps));
 
-  const auto layout = MatrixLayout::Build(num_qubits, swaps, num_threads);
-  const auto matrix_chunks = MatrixChunks::Build(state, layout, num_threads);
+  const auto layout = MatrixLayout::Build<FP>(num_qubits, swaps, num_threads);
+  const auto matrix_chunks =
+      MatrixChunks<FP>::Build(state, layout, num_threads);
 
   const auto pair_count = matrix_chunks.ChunkPairCount();
 #pragma omp parallel for schedule(static) num_threads(num_threads)
