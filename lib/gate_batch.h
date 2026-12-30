@@ -251,13 +251,6 @@ struct PendingGate {
   }
 };
 
-// Measure after every gate before gate_end has executed. Measurements at the
-// same circuit timestep share one boundary and preserve their qubit-list order.
-struct MeasurementBoundary {
-  std::size_t gate_end;
-  Measurement measurement;
-};
-
 // The active window is a contiguous range of unexecuted gates in time order.
 // All gate pointers refer to the caller's circuit, which must outlive this list.
 template <typename FP>
@@ -315,13 +308,10 @@ class PendingGateList {
     if (gate_error != CircuitError::kOk) return gate_error;
 
     list.OrderGatesByTimeStep();
-    list.gate_end_ = list.gates_.size();
-    if (stats) stats->num_raw_gates = list.TotalGates();
+    list.OpenRemainingWindow();
+    if (stats) stats->num_raw_gates = list.Size();
     return list;
   }
-
-  // Measurement boundaries use absolute positions in the original list.
-  std::size_t TotalGates() const { return gates_.size(); }
 
   auto begin() const { return gates_.begin() + first_pending_; }
   auto end() const { return gates_.begin() + gate_end_; }
@@ -332,21 +322,22 @@ class PendingGateList {
     return begin()[i];
   }
 
-  const std::vector<MeasurementBoundary>& MeasurementBoundaries() const {
-    return measurement_boundaries_;
+  const std::vector<Measurement>& Measurements() const { return measurements_; }
+
+  // Include every gate at this timestep, even if it followed a measurement
+  // on a disjoint qubit in the original circuit.
+  void OpenWindowThrough(unsigned time_step) {
+    gate_end_ = first_pending_;
+    while (gate_end_ < gates_.size() &&
+           gates_[gate_end_].gate->time <= time_step) {
+      ++gate_end_;
+    }
   }
 
-  // Exclusive end index of gates at or before `time_step`.
-  std::size_t GateEndAtOrBefore(unsigned time_step) const {
-    return AdvanceGateEnd(first_pending_, time_step);
-  }
+  void OpenRemainingWindow() { gate_end_ = gates_.size(); }
 
-  // Every pending-gate traversal, including planner seeds and lookahead, stops
-  // at this exclusive boundary. Advance it only after the current range drains.
-  void SetGateEnd(std::size_t gate_end) {
-    assert(gate_end >= first_pending_ && gate_end <= gates_.size());
-    gate_end_ = gate_end;
-  }
+  // An empty window can still be followed by gates at later timesteps.
+  bool AllGatesCompleted() const { return first_pending_ == gates_.size(); }
 
   // Single-tile execution consumes the entire window in order.
   void MarkWindowCompleted() { first_pending_ = gate_end_; }
@@ -359,17 +350,23 @@ class PendingGateList {
       pending.gate = nullptr;
     }
 
-    // Compact toward the end so later windows keep their absolute positions.
+    // Compact toward the end to leave later windows untouched.
     // [A B C D | E F] minus B,D becomes [_ _ A C | E F].
-    auto first = std::make_reverse_iterator(gates_.begin() + gate_end_);
-    auto last = std::make_reverse_iterator(gates_.begin() + first_pending_);
-    auto kept = std::remove_if(first, last, [](const PendingGate& pending) {
-      return pending.gate == nullptr;
-    });
+    const auto kept = std::remove_if(
+        rbegin(), rend(),
+        [](const PendingGate& pending) { return pending.gate == nullptr; });
     first_pending_ = kept.base() - gates_.begin();
   }
 
  private:
+  auto rbegin() {
+    return std::make_reverse_iterator(gates_.begin() + gate_end_);
+  }
+
+  auto rend() {
+    return std::make_reverse_iterator(gates_.begin() + first_pending_);
+  }
+
   // Check the original circuit order before sorting or remapping any gates.
   struct TimeOrder {
     TimeOrder(unsigned num_qubits, const std::vector<unsigned>& callbacks)
@@ -424,11 +421,11 @@ class PendingGateList {
   // Validation guarantees measurements arrive in timestep order. Preserve
   // their qubit order when combining measurements at the same timestep.
   void AddMeasurement(const Measurement& measurement) {
-    if (measurement_boundaries_.empty() ||
-        measurement_boundaries_.back().measurement.time != measurement.time) {
-      measurement_boundaries_.push_back({0, measurement});
+    if (measurements_.empty() ||
+        measurements_.back().time != measurement.time) {
+      measurements_.push_back(measurement);
     } else {
-      auto& qubits = measurement_boundaries_.back().measurement.qubits;
+      auto& qubits = measurements_.back().qubits;
       qubits.insert(
           qubits.end(), measurement.qubits.begin(), measurement.qubits.end());
     }
@@ -442,29 +439,17 @@ class PendingGateList {
     return CircuitError::kOk;
   }
 
-  std::size_t AdvanceGateEnd(std::size_t end, unsigned time) const {
-    while (end < gates_.size() && gates_[end].gate->time <= time) ++end;
-    return end;
-  }
-
   void OrderGatesByTimeStep() {
     std::stable_sort(
         gates_.begin(), gates_.end(), [](const auto& a, const auto& b) {
           return a.gate->time < b.gate->time;
         });
-    // Each boundary follows all gates in its timestep, including disjoint
-    // gates originally listed after a measurement.
-    std::size_t end = 0;
-    for (auto& boundary : measurement_boundaries_) {
-      end = AdvanceGateEnd(end, boundary.measurement.time);
-      boundary.gate_end = end;
-    }
   }
 
-  std::vector<MeasurementBoundary> measurement_boundaries_;
-  std::size_t gate_end_ = 0;
+  std::vector<Measurement> measurements_;
   std::vector<PendingGate> gates_;
   std::size_t first_pending_ = 0;
+  std::size_t gate_end_ = 0;
 };
 
 }  // namespace gate_batch_internal

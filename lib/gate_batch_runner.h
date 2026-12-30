@@ -42,10 +42,9 @@
 //   GateBatchRunner::Run
 //     SimulateCircuit / SimulateCircuitWithCallback
 //       PrepareSimulation          validate parameters, extract gates/boundaries
-//       ExecuteThroughTimeStep     drain measurements and gates up to a window
-//       ExecuteRemainingOperations drain remaining measurement boundaries/gates
-//         ExecuteGatesUntil        plan, place, build and execute until a boundary
-//             SimulateSingleTile   bypass planning when the state fits one tile
+//       ExecuteOperations          process measurements through a callback or end
+//         ExecuteWindow            plan, place, build and execute active gates
+//           SimulateSingleTile     bypass planning when the state fits one tile
 //         Measure                  sample and collapse the full state
 //       RestoreIdentityQubitOrder  for State and callback overloads
 //       FinishSimulation
@@ -286,9 +285,9 @@ class GateBatchRunner {
     if (!pending_gates) return false;
 
     const auto simulation_start = StartSimulationClock();
-    std::size_t boundary_index = 0;
-    if (!ExecuteRemainingOperations(
-            *pending_gates, boundary_index, measurement_results)) {
+    std::size_t measurement_index = 0;
+    if (!ExecuteOperations(
+            *pending_gates, measurement_index, measurement_results)) {
       return false;
     }
     if (order == QubitOrderOnExit::kRestoreIdentity) {
@@ -310,24 +309,21 @@ class GateBatchRunner {
 
     if (!circuit.ops.empty()) {
       std::vector<MeasurementResult> discarded_results;
-      std::size_t boundary_index = 0;
+      std::size_t measurement_index = 0;
       for (std::size_t k = 0; k < times_to_measure_at.size(); ++k) {
-        const unsigned time_step = times_to_measure_at[k];
-        const auto gate_end = pending_gates->GateEndAtOrBefore(time_step);
-        if (!ExecuteThroughTimeStep(
-                *pending_gates, boundary_index, time_step, gate_end,
-                discarded_results)) {
+        if (!ExecuteOperations(*pending_gates, measurement_index,
+                               discarded_results, times_to_measure_at[k])) {
           return false;
         }
         RestoreIdentityQubitOrder();
         measure(unsigned(k), state_space, state);
-        if (boundary_index == pending_gates->MeasurementBoundaries().size() &&
-            gate_end == pending_gates->TotalGates()) {
+        if (measurement_index == pending_gates->Measurements().size() &&
+            pending_gates->AllGatesCompleted()) {
           break;
         }
       }
-      if (!ExecuteRemainingOperations(
-              *pending_gates, boundary_index, discarded_results)) {
+      if (!ExecuteOperations(
+              *pending_gates, measurement_index, discarded_results)) {
         return false;
       }
     }
@@ -353,28 +349,30 @@ class GateBatchRunner {
     return std::get<PendingGateList>(std::move(result));
   }
 
-  bool ExecuteThroughTimeStep(
-      PendingGateList& pending_gates, std::size_t& boundary_index,
-      std::optional<unsigned> time_step, std::size_t gate_end,
-      std::vector<MeasurementResult>& measurement_results) {
-    const auto& boundaries = pending_gates.MeasurementBoundaries();
-    while (boundary_index < boundaries.size()) {
-      const auto& boundary = boundaries[boundary_index];
-      if (time_step && boundary.measurement.time > *time_step) break;
-      if (!ExecuteGatesUntil(pending_gates, boundary.gate_end) ||
-          !Measure(boundary.measurement, measurement_results)) {
+  // Run through the requested callback timestep, or drain the circuit.
+  bool ExecuteOperations(
+      PendingGateList& pending_gates, std::size_t& measurement_index,
+      std::vector<MeasurementResult>& measurement_results,
+      std::optional<unsigned> through_time = std::nullopt) {
+    const auto& measurements = pending_gates.Measurements();
+    while (measurement_index < measurements.size()) {
+      const auto& measurement = measurements[measurement_index];
+      if (through_time && measurement.time > *through_time) break;
+
+      pending_gates.OpenWindowThrough(measurement.time);
+      if (!ExecuteWindow(pending_gates) ||
+          !Measure(measurement, measurement_results)) {
         return false;
       }
-      ++boundary_index;
+      ++measurement_index;
     }
-    return ExecuteGatesUntil(pending_gates, gate_end);
-  }
 
-  bool ExecuteRemainingOperations(
-      PendingGateList& pending_gates, std::size_t& boundary_index,
-      std::vector<MeasurementResult>& measurement_results) {
-    return ExecuteThroughTimeStep(pending_gates, boundary_index, std::nullopt,
-                                  pending_gates.TotalGates(), measurement_results);
+    if (through_time) {
+      pending_gates.OpenWindowThrough(*through_time);
+    } else {
+      pending_gates.OpenRemainingWindow();
+    }
+    return ExecuteWindow(pending_gates);
   }
 
   bool ValidateParameters() const {
@@ -405,8 +403,7 @@ class GateBatchRunner {
     return false;
   }
 
-  bool ExecuteGatesUntil(PendingGateList& pending_gates, std::size_t gate_end) {
-    pending_gates.SetGateEnd(gate_end);
+  bool ExecuteWindow(PendingGateList& pending_gates) {
     if (!pending_gates.HasPendingGates()) return true;
 
     const GateBatchBuilder builder(param_, zones_, pending_gates, &stats_);

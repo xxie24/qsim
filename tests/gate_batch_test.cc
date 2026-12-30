@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
 #include <variant>
 #include <vector>
 
@@ -87,22 +88,21 @@ TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
     return pending;
   };
 
-  gates.SetGateEnd(0);
-  EXPECT_TRUE(times().empty());
-  gates.SetGateEnd(gates.MeasurementBoundaries().front().gate_end);
+  gates.OpenWindowThrough(gates.Measurements().front().time);
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 1, 2, 3}));
   gates.MarkCompleted({{3, 1}, gates[3].target_mask | gates[1].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 2}));
-  EXPECT_EQ(gates.GateEndAtOrBefore(3), 4);
+  EXPECT_FALSE(gates.AllGatesCompleted());
   gates.MarkCompleted({{0}, gates[0].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{2}));
   gates.MarkCompleted({{0}, gates[0].target_mask});
   EXPECT_FALSE(gates.HasPendingGates());
 
-  gates.SetGateEnd(gates.TotalGates());
+  gates.OpenRemainingWindow();
   EXPECT_EQ(times(), (std::vector<unsigned>{4}));
   gates.MarkWindowCompleted();
   EXPECT_TRUE(times().empty());
+  EXPECT_TRUE(gates.AllGatesCompleted());
 }
 
 TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
@@ -120,19 +120,43 @@ TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
   auto result = Gates::FromCircuit(circuit, 6, 4);
   ASSERT_TRUE(std::holds_alternative<Gates>(result));
   auto& gates = std::get<Gates>(result);
-  const auto& boundaries = gates.MeasurementBoundaries();
-  ASSERT_EQ(boundaries.size(), 4);
-  EXPECT_EQ(boundaries[0].gate_end, 0);
-  EXPECT_EQ(boundaries[1].gate_end, 1);
-  EXPECT_EQ(boundaries[1].measurement.qubits, (Qubits{2, 0}));
-  EXPECT_EQ(boundaries[2].gate_end, 1);
-  EXPECT_EQ(boundaries[3].gate_end, 2);
+  const auto& measurements = gates.Measurements();
+  ASSERT_EQ(measurements.size(), 4);
+  EXPECT_EQ(measurements[1].qubits, (Qubits{2, 0}));
 
-  for (const auto& boundary : boundaries) {
-    gates.SetGateEnd(boundary.gate_end);
+  const std::size_t expected_sizes[] = {0, 1, 0, 1};
+  for (std::size_t i = 0; i < measurements.size(); ++i) {
+    gates.OpenWindowThrough(measurements[i].time);
+    EXPECT_EQ(gates.Size(), expected_sizes[i]);
     gates.MarkWindowCompleted();
     EXPECT_FALSE(gates.HasPendingGates());
   }
+  EXPECT_TRUE(gates.AllGatesCompleted());
+}
+
+TEST(PendingGateListTest, RepeatedCallbacksDoNotReplayGates) {
+  const TestCircuit circuit{
+      2, {GateHd<float>::Create(1, 0), GateHd<float>::Create(3, 1)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4, {0, 1, 1, 2});
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  auto& gates = std::get<Gates>(result);
+
+  gates.OpenWindowThrough(0);
+  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_FALSE(gates.AllGatesCompleted());
+  gates.OpenWindowThrough(1);
+  ASSERT_EQ(gates.Size(), 1);
+  EXPECT_EQ(gates[0].gate->time, 1);
+  gates.MarkWindowCompleted();
+
+  gates.OpenWindowThrough(1);
+  EXPECT_FALSE(gates.HasPendingGates());
+  gates.OpenWindowThrough(2);
+  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_FALSE(gates.AllGatesCompleted());
+  gates.OpenRemainingWindow();
+  ASSERT_EQ(gates.Size(), 1);
+  EXPECT_EQ(gates[0].gate->time, 3);
 }
 
 }  // namespace
