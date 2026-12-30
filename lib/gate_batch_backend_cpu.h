@@ -241,8 +241,8 @@ class CpuGateBatchBackend {
 
   static void ExecuteGate(
       const TileSimulator& simulator, const ExecutableGate& gate,
-      uint64_t tile, typename TileStateSpace::State& view) {
-    if (!gate.external_controls.SatisfiedBy(tile)) return;
+      uint64_t tile_index, typename TileStateSpace::State& view) {
+    if (!gate.external_controls.SatisfiedBy(tile_index)) return;
 
     const auto& local = gate.local_controls;
     if (local.qubits.empty()) {
@@ -254,12 +254,12 @@ class CpuGateBatchBackend {
   }
 
   void ExecuteGatesOnTile(
-      const std::vector<ExecutableGate>& gates, uint64_t tile) const {
+      const std::vector<ExecutableGate>& gates, uint64_t tile_index) const {
     const TileSimulator simulator(1);
-    auto* data = state_data_ + tile * partition_.scalars_per_tile;
+    auto* data = state_data_ + tile_index * partition_.scalars_per_tile;
     auto view = TileStateSpace::Create(data, partition_.tile_qubits);
     for (const auto& gate : gates) {
-      ExecuteGate(simulator, gate, tile, view);
+      ExecuteGate(simulator, gate, tile_index, view);
     }
   }
 
@@ -286,8 +286,9 @@ class CpuGateBatchBackend {
 
   void ExecuteIndependentTiles(const std::vector<ExecutableGate>& gates) const {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(active_threads_)
-    for (int64_t tile = 0; tile < partition_.num_tiles; ++tile) {
-      ExecuteGatesOnTile(gates, tile);
+    for (int64_t tile_index = 0; tile_index < partition_.num_tiles;
+         ++tile_index) {
+      ExecuteGatesOnTile(gates, tile_index);
     }
   }
 

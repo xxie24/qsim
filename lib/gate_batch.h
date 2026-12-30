@@ -158,7 +158,9 @@ class ExternalControls {
     if (value) values_ |= bit;
   }
 
-  bool SatisfiedBy(uint64_t tile) const { return (tile & mask_) == values_; }
+  bool SatisfiedBy(uint64_t tile_index) const {
+    return (tile_index & mask_) == values_;
+  }
 
  private:
   uint64_t mask_ = 0;
