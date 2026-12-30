@@ -19,9 +19,13 @@
 #include "gtest/gtest.h"
 
 #include "../lib/circuit.h"
+#include "../lib/fuser_mqubit.h"
 #include "../lib/gate.h"
 #include "../lib/gate_batch.h"
+#include "../lib/gate_batch_builder.h"
 #include "../lib/gates_qsim.h"
+#include "../lib/io.h"
+#include "../lib/qubit_layout.h"
 #include "../lib/qubit_swap.h"
 
 namespace qsim {
@@ -64,6 +68,34 @@ TEST(QubitSwapTest, PreservesDoublePrecision) { CheckQubitSwaps<double>(); }
 using Gates = PendingGateList<float>;
 using TestCircuit =
     Circuit<std::variant<Gate<float>, ControlledGate<float>, Measurement>>;
+
+TEST(GateBatchBuilderTest, RemapsTargetsAndSplitsControlsInPhysicalOrder) {
+  const TestCircuit circuit{
+      6, {GateCNot<float>::Create(0, 0, 1).ControlledBy(
+             {2, 3, 4, 5}, {1, 1, 0, 0})}};
+  auto result = Gates::FromCircuit(circuit, 6, 4);
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  const auto& pending = std::get<Gates>(result);
+
+  QubitLayout layout(6);
+  layout.SwapPhysicalPositions(0, 1);
+  layout.SwapPhysicalPositions(2, 5);
+  const QubitZones zones{0, 4, 6};
+  using Fuser = MultiQubitGateFuser<IO>;
+  Fuser::Parameter param;
+  GateBatchBuilder<float, Fuser> builder(param, zones, pending);
+  const auto batch = builder.Build({{0}, pending[0].target_mask}, layout);
+  ASSERT_TRUE(batch.has_value());
+  ASSERT_EQ(batch->size(), 1);
+
+  const auto& gate = batch->front();
+  EXPECT_EQ(gate.qubits, (Qubits{0, 1}));
+  EXPECT_EQ(gate.matrix, GateCNot<float>::Create(0, 1, 0).matrix);
+  EXPECT_EQ(gate.controls, (Qubits{2, 3}));
+  EXPECT_EQ(gate.control_values, 2u);
+  EXPECT_EQ(gate.tile_control_mask, 3u);
+  EXPECT_EQ(gate.tile_control_values, 2u);
+}
 
 TEST(PendingGateListTest, RejectsUnsortedObservationTimes) {
   const TestCircuit circuit{1, {GateHd<float>::Create(0, 0)}};

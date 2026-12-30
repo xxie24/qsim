@@ -90,66 +90,61 @@ class GateBatchBuilder {
     return mapped;
   }
 
-  // Target matrix order and control-value order are independent. Sorting the
-  // mapped controls must move each required value with its control qubit.
   static MappedGate MapGate(
       const PendingGate<FP>& pending, const QubitLayout& layout,
       unsigned time) {
     auto target = MapTargets(*pending.gate, layout, time);
-    if (pending.controlled_gate == nullptr) return target;
-
-    struct MappedControl {
-      unsigned position;
-      unsigned value;
-    };
-    const auto& raw = *pending.controlled_gate;
-    std::vector<MappedControl> controls;
-    controls.reserve(raw.controlled_by.size());
-    for (unsigned i = 0; i < raw.controlled_by.size(); ++i) {
-      controls.push_back(
-          {layout.PhysicalPositionOf(raw.controlled_by[i]),
-           unsigned((raw.cmask >> i) & 1)});
-    }
-    std::sort(
-        controls.begin(), controls.end(),
-        [](const auto& a, const auto& b) { return a.position < b.position; });
+    if (!pending.controlled_gate) return target;
 
     ControlledGate<FP> physical;
     static_cast<Gate<FP>&>(physical) = std::move(target);
-    physical.cmask = 0;
-    for (const MappedControl& control : controls) {
-      physical.cmask |= uint64_t{control.value}
-                        << physical.controlled_by.size();
-      physical.controlled_by.push_back(control.position);
-    }
+    MapControls(*pending.controlled_gate, layout, physical);
     return physical;
   }
 
-  // Sorts the qubits in ascending order, as the simulator expects, and permutes
-  // the matrix to match.
-  static void NormalizeGateQubitOrder(Qubits& qubits, Matrix<FP>& matrix) {
-    const auto permutation = NormalToGateOrderPermutation(qubits);
-    if (permutation.empty()) return;
+  static Gate<FP> MapTargets(
+      const Gate<FP>& gate, const QubitLayout& layout, unsigned time) {
+    Gate<FP> mapped{};
+    mapped.time = time;
+    mapped.matrix = gate.matrix;
+    mapped.qubits.reserve(gate.qubits.size());
+    for (unsigned q : gate.qubits) {
+      mapped.qubits.push_back(layout.PhysicalPositionOf(q));
+    }
 
-    MatrixShuffle(permutation, qubits.size(), matrix);
-    std::sort(qubits.begin(), qubits.end());
+    // Apply the same permutation to the matrix and its target positions.
+    const auto order = NormalToGateOrderPermutation(mapped.qubits);
+    if (!order.empty()) {
+      MatrixShuffle(order, order.size(), mapped.matrix);
+      for (unsigned i = 0; i < order.size(); ++i) {
+        mapped.qubits[i] = layout.PhysicalPositionOf(gate.qubits[order[i]]);
+      }
+    }
+    return mapped;
   }
 
-  // Returns `raw_gate` rewritten to act on the physical positions that `layout`
-  // stores its logical qubits at, with the qubits sorted as the simulator
-  // expects.
-  static Gate<FP> MapTargets(
-      const Gate<FP>& raw_gate, const QubitLayout& layout, unsigned time) {
-    // kind, params and swapped keep their zero defaults; the fuser ignores
-    // them.
-    Gate<FP> physical_gate{};
-    physical_gate.time = time;
-    for (unsigned q : raw_gate.qubits) {
-      physical_gate.qubits.push_back(layout.PhysicalPositionOf(q));
+  static void MapControls(
+      const ControlledGate<FP>& gate, const QubitLayout& layout,
+      ControlledGate<FP>& mapped) {
+    // Index both masks by physical position so each control keeps its value
+    // when we emit the controls in increasing order.
+    QubitMask controls = 0;
+    QubitMask ones = 0;
+    for (unsigned i = 0; i < gate.controlled_by.size(); ++i) {
+      const auto position = layout.PhysicalPositionOf(gate.controlled_by[i]);
+      const auto bit = QubitMask{1} << position;
+      controls |= bit;
+      if (Contains(gate.cmask, i)) ones |= bit;
     }
-    physical_gate.matrix = raw_gate.matrix;
-    NormalizeGateQubitOrder(physical_gate.qubits, physical_gate.matrix);
-    return physical_gate;
+
+    mapped.cmask = 0;
+    mapped.controlled_by.reserve(gate.controlled_by.size());
+    ForEachQubit(controls, [&](unsigned position) {
+      if (Contains(ones, position)) {
+        mapped.cmask |= QubitMask{1} << mapped.controlled_by.size();
+      }
+      mapped.controlled_by.push_back(position);
+    });
   }
 
   std::optional<ExecutableBatch> FuseAndConvert(
@@ -167,14 +162,13 @@ class GateBatchBuilder {
     ExecutableBatch executable;
     executable.reserve(fused_ops.size());
     for (auto& operation : fused_ops) {
-      const auto& const_operation = std::as_const(operation);
-      if (const auto* controlled =
-              OpGetAlternative<ControlledGate<FP>>(const_operation)) {
-        executable.push_back(MakeExecutableGate(*controlled));
-      } else {
-        auto* fused = OpGetAlternative<FusedGate<FP>>(operation);
-        assert(fused != nullptr);
+      if (auto* fused = OpGetAlternative<FusedGate<FP>>(operation)) {
         executable.push_back(MakeExecutableGate(*fused));
+      } else {
+        const auto* controlled =
+            OpGetAlternative<ControlledGate<FP>>(std::as_const(operation));
+        assert(controlled != nullptr);
+        executable.push_back(MakeExecutableGate(*controlled));
       }
     }
     return executable;

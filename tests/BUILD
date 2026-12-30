@@ -339,8 +339,10 @@ cc_test(
     }),
     deps = [
         "//lib:circuit",
+        "//lib:fuser_mqubit",
         "//lib:gate",
         "//lib:gates_qsim",
+        "//lib:io",
         "//lib:run_qsim_gate_batch",
         "@com_google_googletest//:gtest_main",
     ],
