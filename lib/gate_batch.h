@@ -322,7 +322,15 @@ class PendingGateList {
     return begin()[i];
   }
 
-  const std::vector<Measurement>& Measurements() const { return measurements_; }
+  const Measurement* NextMeasurement() const {
+    if (next_measurement_ == measurements_.size()) return nullptr;
+    return &measurements_[next_measurement_];
+  }
+
+  void MarkMeasurementCompleted() {
+    assert(NextMeasurement() != nullptr);
+    ++next_measurement_;
+  }
 
   // Include every gate at this timestep, even if it followed a measurement
   // on a disjoint qubit in the original circuit.
@@ -336,8 +344,10 @@ class PendingGateList {
 
   void OpenRemainingWindow() { gate_end_ = gates_.size(); }
 
-  // An empty window can still be followed by gates at later timesteps.
-  bool AllGatesCompleted() const { return first_pending_ == gates_.size(); }
+  // An empty window can still be followed by gates or measurements.
+  bool AllOperationsCompleted() const {
+    return first_pending_ == gates_.size() && NextMeasurement() == nullptr;
+  }
 
   // Single-tile execution consumes the entire window in order.
   void MarkWindowCompleted() { first_pending_ = gate_end_; }
@@ -447,6 +457,7 @@ class PendingGateList {
   }
 
   std::vector<Measurement> measurements_;
+  std::size_t next_measurement_ = 0;
   std::vector<PendingGate> gates_;
   std::size_t first_pending_ = 0;
   std::size_t gate_end_ = 0;

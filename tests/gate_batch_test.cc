@@ -88,21 +88,24 @@ TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
     return pending;
   };
 
-  gates.OpenWindowThrough(gates.Measurements().front().time);
+  ASSERT_NE(gates.NextMeasurement(), nullptr);
+  gates.OpenWindowThrough(gates.NextMeasurement()->time);
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 1, 2, 3}));
   gates.MarkCompleted({{3, 1}, gates[3].target_mask | gates[1].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 2}));
-  EXPECT_FALSE(gates.AllGatesCompleted());
+  EXPECT_FALSE(gates.AllOperationsCompleted());
   gates.MarkCompleted({{0}, gates[0].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{2}));
   gates.MarkCompleted({{0}, gates[0].target_mask});
   EXPECT_FALSE(gates.HasPendingGates());
+  gates.MarkMeasurementCompleted();
+  EXPECT_FALSE(gates.AllOperationsCompleted());
 
   gates.OpenRemainingWindow();
   EXPECT_EQ(times(), (std::vector<unsigned>{4}));
   gates.MarkWindowCompleted();
   EXPECT_TRUE(times().empty());
-  EXPECT_TRUE(gates.AllGatesCompleted());
+  EXPECT_TRUE(gates.AllOperationsCompleted());
 }
 
 TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
@@ -120,18 +123,24 @@ TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
   auto result = Gates::FromCircuit(circuit, 6, 4);
   ASSERT_TRUE(std::holds_alternative<Gates>(result));
   auto& gates = std::get<Gates>(result);
-  const auto& measurements = gates.Measurements();
-  ASSERT_EQ(measurements.size(), 4);
-  EXPECT_EQ(measurements[1].qubits, (Qubits{2, 0}));
-
+  const unsigned expected_times[] = {0, 1, 2, 4};
   const std::size_t expected_sizes[] = {0, 1, 0, 1};
-  for (std::size_t i = 0; i < measurements.size(); ++i) {
-    gates.OpenWindowThrough(measurements[i].time);
+  for (std::size_t i = 0; i < 4; ++i) {
+    const auto* measurement = gates.NextMeasurement();
+    ASSERT_NE(measurement, nullptr);
+    EXPECT_EQ(measurement->time, expected_times[i]);
+    if (i == 1) EXPECT_EQ(measurement->qubits, (Qubits{2, 0}));
+
+    gates.OpenWindowThrough(measurement->time);
     EXPECT_EQ(gates.Size(), expected_sizes[i]);
     gates.MarkWindowCompleted();
     EXPECT_FALSE(gates.HasPendingGates());
+    EXPECT_FALSE(gates.AllOperationsCompleted());
+    EXPECT_EQ(gates.NextMeasurement(), measurement);
+    gates.MarkMeasurementCompleted();
   }
-  EXPECT_TRUE(gates.AllGatesCompleted());
+  EXPECT_EQ(gates.NextMeasurement(), nullptr);
+  EXPECT_TRUE(gates.AllOperationsCompleted());
 }
 
 TEST(PendingGateListTest, RepeatedCallbacksDoNotReplayGates) {
@@ -143,7 +152,7 @@ TEST(PendingGateListTest, RepeatedCallbacksDoNotReplayGates) {
 
   gates.OpenWindowThrough(0);
   EXPECT_FALSE(gates.HasPendingGates());
-  EXPECT_FALSE(gates.AllGatesCompleted());
+  EXPECT_FALSE(gates.AllOperationsCompleted());
   gates.OpenWindowThrough(1);
   ASSERT_EQ(gates.Size(), 1);
   EXPECT_EQ(gates[0].gate->time, 1);
@@ -153,7 +162,7 @@ TEST(PendingGateListTest, RepeatedCallbacksDoNotReplayGates) {
   EXPECT_FALSE(gates.HasPendingGates());
   gates.OpenWindowThrough(2);
   EXPECT_FALSE(gates.HasPendingGates());
-  EXPECT_FALSE(gates.AllGatesCompleted());
+  EXPECT_FALSE(gates.AllOperationsCompleted());
   gates.OpenRemainingWindow();
   ASSERT_EQ(gates.Size(), 1);
   EXPECT_EQ(gates[0].gate->time, 3);
