@@ -49,7 +49,13 @@ class GateBatchBuilder {
   std::optional<ExecutableBatch> Build(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
-    return FuseAndConvert(MapBatch(plan, layout));
+    const auto schedule = ScheduleGates(plan);
+    std::vector<MappedGate> mapped;
+    mapped.reserve(schedule.size());
+    for (const auto& [index, time] : schedule) {
+      mapped.push_back(MapGate(pending_gates_[index], layout, time));
+    }
+    return FuseAndConvert(mapped);
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
@@ -67,27 +73,32 @@ class GateBatchBuilder {
  private:
   using MappedGate = std::variant<Gate<FP>, ControlledGate<FP>>;
 
-  std::vector<MappedGate> MapBatch(
-      const GateBatchPlan& plan, const QubitLayout& layout) const {
-    std::vector<MappedGate> mapped;
-    mapped.reserve(plan.gate_indices.size());
+  struct ScheduledGate {
+    std::size_t index;
+    unsigned time;
+  };
 
-    // Gates sharing any target or control retain their order. Independent
-    // gates share layers so the fuser can combine them.
+  // Sort indices before mapping so the sort never moves gate matrices.
+  std::vector<ScheduledGate> ScheduleGates(const GateBatchPlan& plan) const {
+    std::vector<ScheduledGate> schedule;
+    schedule.reserve(plan.gate_indices.size());
+
+    // Gates sharing a target or control retain their order. Independent
+    // gates can share a layer.
     std::vector<unsigned> next_time(zones_.num_qubits, 0);
-    for (std::size_t idx : plan.gate_indices) {
-      const auto& gate = pending_gates_[idx];
+    for (std::size_t index : plan.gate_indices) {
+      const auto qubits = pending_gates_[index].all_mask;
       unsigned time = 0;
-      ForEachQubit(gate.all_mask, [&](unsigned q) {
+      ForEachQubit(qubits, [&](unsigned q) {
         time = std::max(time, next_time[q]);
       });
-      ForEachQubit(gate.all_mask, [&](unsigned q) { next_time[q] = time + 1; });
-      mapped.push_back(MapGate(gate, layout, time));
+      ForEachQubit(qubits, [&](unsigned q) { next_time[q] = time + 1; });
+      schedule.push_back({index, time});
     }
     std::stable_sort(
-        mapped.begin(), mapped.end(),
-        [](const auto& a, const auto& b) { return OpTime(a) < OpTime(b); });
-    return mapped;
+        schedule.begin(), schedule.end(),
+        [](const auto& a, const auto& b) { return a.time < b.time; });
+    return schedule;
   }
 
   static MappedGate MapGate(
