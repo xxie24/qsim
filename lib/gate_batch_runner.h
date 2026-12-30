@@ -127,7 +127,7 @@ struct DefaultGateBatchAlgorithms {
 };
 
 // For multi-tile runs, GateBatchPlanner reads the zones, pending gates,
-// current layout, and lookahead budget. PlanNextGateBatch() selects gates
+// current layout, and packing seed limit. PlanNextGateBatch() selects gates
 // from the active window in a legal order, with targets that fit the remap slots.
 template <typename IO, typename Fuser, typename GateBatchBackend,
           typename RGen = std::mt19937,
@@ -165,8 +165,8 @@ class GateBatchRunner {
     // Unset lets the backend choose; a set value is used as given.
     std::optional<unsigned> tile_qubits;
     uint64_t seed = 1;
-    // Most lookahead seeds the planner tries per batch; see PlanNextGateBatch.
-    unsigned max_lookahead_seeds = 64;
+    // Maximum number of ranked cones to try as seeds for packing one tile.
+    unsigned max_packing_seeds = 64;
   };
 
   // Run with either state type and discard the measurement record.
@@ -380,7 +380,7 @@ class GateBatchRunner {
     if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
     const GateBatchPlanner planner(
-        zones_, pending_gates, layout_, param_.max_lookahead_seeds, &stats_);
+        zones_, pending_gates, layout_, param_.max_packing_seeds, &stats_);
     const QubitPlacement placement(zones_);
 
     while (pending_gates.HasPendingGates()) {

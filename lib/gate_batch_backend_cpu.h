@@ -81,7 +81,7 @@ struct TilePartition {
         tile_qubits(ChooseTileQubits(
             state_qubits, requested_tile_qubits, num_threads,
             default_tile_qubits)),
-        floats_per_tile(StateSpace::MinSize(tile_qubits)),
+        scalars_per_tile(StateSpace::MinSize(tile_qubits)),
         num_tiles(int64_t{1} << (state_qubits - tile_qubits)) {}
 
   // A requested size is used as given. Otherwise the state is split into
@@ -103,7 +103,7 @@ struct TilePartition {
 
   unsigned num_state_qubits;
   unsigned tile_qubits;
-  uint64_t floats_per_tile;
+  uint64_t scalars_per_tile;
   int64_t num_tiles;
 };
 
@@ -287,7 +287,7 @@ class CpuGateBatchBackend {
   void ExecuteGatesOnTile(
       const std::vector<ExecutableGate>& gates, int64_t tile) const {
     gate_batch_internal::TileFor::Configure(1, 0);
-    auto* tile_data = state_data_ + tile * partition_.floats_per_tile;
+    auto* tile_data = state_data_ + tile * partition_.scalars_per_tile;
     auto tile_view = TileStateSpace::Create(tile_data, partition_.tile_qubits);
     const auto tile_bits = static_cast<uint64_t>(tile);
 

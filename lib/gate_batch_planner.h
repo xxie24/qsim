@@ -116,12 +116,12 @@ class GateBatchPlanner {
 
   GateBatchPlanner(
       const QubitZones& zones, const PendingGateList& pending_gates,
-      const QubitLayout& layout, unsigned max_lookahead_seeds,
+      const QubitLayout& layout, unsigned max_packing_seeds,
       GateBatchStats* stats = nullptr)
       : constraints_(zones, layout),
         pending_gates_(pending_gates),
         layout_(layout),
-        max_lookahead_seeds_(max_lookahead_seeds),
+        max_packing_seeds_(max_packing_seeds),
         stats_(stats) {}
 
   GateBatchPlan PlanNextGateBatch() const {
@@ -333,9 +333,9 @@ class GateBatchPlanner {
       QubitMask resident) const {
     if (ranked.empty()) return {};
 
-    // Always try the top seed, even when the lookahead budget is zero.
+    // Always try the top seed, even when the limit is zero.
     const auto seed_count =
-        std::clamp<std::size_t>(max_lookahead_seeds_, 1, ranked.size());
+        std::clamp<std::size_t>(max_packing_seeds_, 1, ranked.size());
 
     // Packing can add more swap cost than useful work.
     ScoredTile best = ranked.front();
@@ -370,7 +370,7 @@ class GateBatchPlanner {
   const TileConstraints constraints_;
   const PendingGateList& pending_gates_;
   const QubitLayout& layout_;
-  const unsigned max_lookahead_seeds_;
+  const unsigned max_packing_seeds_;
   GateBatchStats* stats_;
 };
 
