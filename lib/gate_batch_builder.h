@@ -192,14 +192,11 @@ class GateBatchBuilder {
     gate.matrix = controlled.matrix;
     for (unsigned i = 0; i < controlled.controlled_by.size(); ++i) {
       const auto position = controlled.controlled_by[i];
-      const auto value = (controlled.cmask >> i) & 1;
+      const bool value = Contains(controlled.cmask, i);
       if (position < zones_.tile_qubits) {
-        gate.control_values |= value << gate.controls.size();
-        gate.controls.push_back(position);
+        gate.local_controls.Add(position, value);
       } else {
-        const auto bit = uint64_t{1} << (position - zones_.tile_qubits);
-        gate.tile_control_mask |= bit;
-        if (value) gate.tile_control_values |= bit;
+        gate.external_controls.Add(position - zones_.tile_qubits, value);
       }
     }
     return gate;

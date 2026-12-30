@@ -271,16 +271,16 @@ class CpuGateBatchBackend {
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
 
-  // External controls are constant throughout a tile. Internal controls are
-  // handled by the simulator without expanding the target matrix.
   void ExecuteGate(const ExecutableGate& gate, uint64_t tile,
                    typename TileStateSpace::State& view) const {
-    if ((tile & gate.tile_control_mask) != gate.tile_control_values) return;
-    if (gate.controls.empty()) {
+    if (!gate.external_controls.SatisfiedBy(tile)) return;
+
+    const auto& local = gate.local_controls;
+    if (local.qubits.empty()) {
       tile_sim_.ApplyGate(gate.qubits, gate.matrix.data(), view);
     } else {
-      tile_sim_.ApplyControlledGate(gate.qubits, gate.controls,
-                                   gate.control_values, gate.matrix.data(), view);
+      tile_sim_.ApplyControlledGate(
+          gate.qubits, local.qubits, local.values, gate.matrix.data(), view);
     }
   }
 

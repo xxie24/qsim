@@ -150,15 +150,40 @@ struct GateBatchPlan {
   }
 };
 
+// The tile simulator expects bit i of values to correspond to qubits[i].
+struct LocalControls {
+  Qubits qubits;
+  uint64_t values = 0;
+
+  void Add(unsigned position, bool value) {
+    if (value) values |= uint64_t{1} << qubits.size();
+    qubits.push_back(position);
+  }
+};
+
+// External controls are constant across a tile and use tile index bits.
+class ExternalControls {
+ public:
+  void Add(unsigned tile_bit, bool value) {
+    const auto bit = uint64_t{1} << tile_bit;
+    mask_ |= bit;
+    if (value) values_ |= bit;
+  }
+
+  bool SatisfiedBy(uint64_t tile) const { return (tile & mask_) == values_; }
+
+ private:
+  uint64_t mask_ = 0;
+  uint64_t values_ = 0;
+};
+
 // Gate in physical qubit order, ready for the backend to apply to a tile.
 template <typename FP>
 struct ExecutableGate {
   Qubits qubits;
   Matrix<FP> matrix;
-  Qubits controls;                 // physical positions inside the tile
-  uint64_t control_values = 0;     // bit i belongs to controls[i]
-  uint64_t tile_control_mask = 0;  // positions relative to the tile index
-  uint64_t tile_control_values = 0;
+  LocalControls local_controls;
+  ExternalControls external_controls;
 };
 
 // Result of circuit validation in PendingGateList::FromCircuit.
