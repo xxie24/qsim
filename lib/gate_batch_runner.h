@@ -40,7 +40,7 @@
 // Reading guide:
 //
 //   GateBatchRunner::Run
-//     SimulateCircuit / SimulateCircuitWithCallback
+//     SimulateCircuit
 //       PrepareSimulation          validate parameters, extract gates/boundaries
 //       ExecuteOperations          process measurements through a callback or end
 //         ExecuteWindow            plan, place, build and execute active gates
@@ -223,7 +223,7 @@ class GateBatchRunner {
       const Parameter& param,
       const std::vector<unsigned>& times_to_measure_at,
       const Circuit& circuit, MeasurementFunc measure) {
-    StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
+    const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
     State state = state_space.Create(circuit.num_qubits);
     if (state_space.IsNull(state)) {
       IO::errorf("not enough memory: is the number of qubits too large?\n");
@@ -232,8 +232,10 @@ class GateBatchRunner {
     state_space.SetStateZero(state);
     QubitLayout layout(circuit.num_qubits);
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
-    return runner.SimulateCircuitWithCallback(
-        circuit, times_to_measure_at, state_space, state, measure);
+    std::vector<MeasurementResult> ignored;
+    return runner.SimulateCircuit(
+        circuit, QubitOrderOnExit::kKeepPermuted, ignored, times_to_measure_at,
+        [&](unsigned k) { measure(k, state_space, state); });
   }
 
  private:
@@ -255,7 +257,8 @@ class GateBatchRunner {
       return false;
     }
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
-    return runner.SimulateCircuit(circuit, order, measurement_results);
+    return runner.SimulateCircuit(circuit, order, measurement_results, {},
+                                  [](unsigned) {});
   }
 
   GateBatchRunner(
@@ -278,43 +281,27 @@ class GateBatchRunner {
     return false;
   }
 
-  template <typename Circuit>
-  bool SimulateCircuit(const Circuit& circuit, QubitOrderOnExit order,
-                       std::vector<MeasurementResult>& measurement_results) {
-    auto pending_gates = PrepareSimulation(circuit);
-    if (!pending_gates) return false;
-
-    const auto simulation_start = StartSimulationClock();
-    if (!ExecuteOperations(*pending_gates, measurement_results)) return false;
-    if (order == QubitOrderOnExit::kRestoreIdentity) {
-      RestoreIdentityQubitOrder();
-    }
-    FinishSimulation(simulation_start);
-    return true;
-  }
-
-  template <typename Circuit, typename MeasurementFunc>
-  bool SimulateCircuitWithCallback(
-      const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at,
-      const StateSpace& state_space, State& state, MeasurementFunc& measure) {
+  template <typename Circuit, typename Callback>
+  bool SimulateCircuit(
+      const Circuit& circuit, QubitOrderOnExit order,
+      std::vector<MeasurementResult>& results,
+      const std::vector<unsigned>& times_to_measure_at, Callback callback) {
     auto pending_gates = PrepareSimulation(circuit, times_to_measure_at);
     if (!pending_gates) return false;
 
     const auto simulation_start = StartSimulationClock();
-
-    if (!circuit.ops.empty()) {
-      std::vector<MeasurementResult> ignored;
-      for (std::size_t k = 0; k < times_to_measure_at.size(); ++k) {
-        if (!ExecuteOperations(
-                *pending_gates, ignored, times_to_measure_at[k])) {
-          return false;
-        }
-        RestoreIdentityQubitOrder();
-        measure(unsigned(k), state_space, state);
-        if (pending_gates->AllOperationsCompleted()) break;
+    for (std::size_t k = 0; k < times_to_measure_at.size(); ++k) {
+      if (pending_gates->AllOperationsCompleted()) break;
+      if (!ExecuteOperations(*pending_gates, results, times_to_measure_at[k])) {
+        return false;
       }
-      if (!ExecuteOperations(*pending_gates, ignored)) return false;
+      RestoreIdentityQubitOrder();
+      callback(unsigned(k));
+    }
+
+    if (!ExecuteOperations(*pending_gates, results)) return false;
+    if (order == QubitOrderOnExit::kRestoreIdentity) {
+      RestoreIdentityQubitOrder();
     }
     FinishSimulation(simulation_start);
     return true;
@@ -323,7 +310,7 @@ class GateBatchRunner {
   template <typename Circuit>
   std::optional<PendingGateList> PrepareSimulation(
       const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at = {}) {
+      const std::vector<unsigned>& times_to_measure_at) {
     if (!ValidateParameters() || !backend_.Prepare()) return std::nullopt;
 
     auto result = PendingGateList::FromCircuit(
