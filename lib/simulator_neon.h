@@ -325,17 +325,42 @@ class SimulatorNEON final : public SimulatorBase {
   }
 
  private:
+  // Each offset addresses four real values followed by four imaginary
+  // values. Read all inputs before overwriting any of them.
+  template <unsigned Dim>
+  static void MultiplyMatrix(const uint64_t* offsets, const fp_type* matrix,
+                             fp_type* data) {
+    float32x4_t re[Dim], im[Dim];
+    for (unsigned j = 0; j < Dim; ++j) {
+      re[j] = vld1q_f32(data + offsets[j]);
+      im[j] = vld1q_f32(data + offsets[j] + 4);
+    }
+
+    for (unsigned r = 0; r < Dim; ++r) {
+      const auto* row = matrix + 2 * Dim * r;
+      auto x = vmulq_n_f32(re[0], row[0]);
+      auto y = vmulq_n_f32(re[0], row[1]);
+      x = vfmsq_n_f32(x, im[0], row[1]);
+      y = vfmaq_n_f32(y, im[0], row[0]);
+      for (unsigned j = 1; j < Dim; ++j) {
+        const auto real = row[2 * j];
+        const auto imag = row[2 * j + 1];
+        x = vfmaq_n_f32(x, re[j], real);
+        y = vfmaq_n_f32(y, re[j], imag);
+        x = vfmsq_n_f32(x, im[j], imag);
+        y = vfmaq_n_f32(y, im[j], real);
+      }
+      vst1q_f32(data + offsets[r], x);
+      vst1q_f32(data + offsets[r] + 4, y);
+    }
+  }
+
   template <unsigned H>
   void ApplyGateH(
       const std::vector<unsigned>& qs, const fp_type* matrix,
       State& state) const {
     auto f = [](unsigned n, unsigned m, uint64_t i, const fp_type* v,
                 const uint64_t* ms, const uint64_t* xss, fp_type* rstate) {
-      constexpr unsigned hsize = 1 << H;
-
-      float32x4_t rs[hsize];
-      float32x4_t is[hsize];
-
       i *= 4;
 
       uint64_t ii = i & ms[0];
@@ -344,39 +369,7 @@ class SimulatorNEON final : public SimulatorBase {
         ii |= i & ms[j];
       }
 
-      auto p0 = rstate + 2 * ii;
-
-      for (unsigned k = 0; k < hsize; ++k) {
-        rs[k] = vld1q_f32(p0 + xss[k]);
-        is[k] = vld1q_f32(p0 + xss[k] + 4);
-      }
-
-      uint64_t j = 0;
-
-      for (unsigned k = 0; k < hsize; ++k) {
-        float32x4_t ru = vdupq_n_f32(v[j]);
-        float32x4_t iu = vdupq_n_f32(v[j + 1]);
-        float32x4_t rn = vmulq_f32(rs[0], ru);
-        float32x4_t in = vmulq_f32(rs[0], iu);
-        rn = vfmsq_f32(rn, is[0], iu);
-        in = vfmaq_f32(in, is[0], ru);
-
-        j += 2;
-
-        for (unsigned l = 1; l < hsize; ++l) {
-          ru = vdupq_n_f32(v[j]);
-          iu = vdupq_n_f32(v[j + 1]);
-          rn = vfmaq_f32(rn, rs[l], ru);
-          in = vfmaq_f32(in, rs[l], iu);
-          rn = vfmsq_f32(rn, is[l], iu);
-          in = vfmaq_f32(in, is[l], ru);
-
-          j += 2;
-        }
-
-        vst1q_f32(p0 + xss[k], rn);
-        vst1q_f32(p0 + xss[k] + 4, in);
-      }
+      MultiplyMatrix<1u << H>(xss, v, rstate + 2 * ii);
     };
 
     uint64_t ms[H + 1];
@@ -487,11 +480,6 @@ class SimulatorNEON final : public SimulatorBase {
     auto f = [](unsigned n, unsigned m, uint64_t i, const fp_type* v,
                 const uint64_t* ms, const uint64_t* xss, uint64_t cvalsh,
                 uint64_t cmaskh, fp_type* rstate) {
-      constexpr unsigned hsize = 1 << H;
-
-      float32x4_t rs[hsize];
-      float32x4_t is[hsize];
-
       i *= 4;
 
       uint64_t ii = i & ms[0];
@@ -502,39 +490,7 @@ class SimulatorNEON final : public SimulatorBase {
 
       if ((ii & cmaskh) != cvalsh) return;
 
-      auto p0 = rstate + 2 * ii;
-
-      for (unsigned k = 0; k < hsize; ++k) {
-        rs[k] = vld1q_f32(p0 + xss[k]);
-        is[k] = vld1q_f32(p0 + xss[k] + 4);
-      }
-
-      uint64_t j = 0;
-
-      for (unsigned k = 0; k < hsize; ++k) {
-        float32x4_t ru = vdupq_n_f32(v[j]);
-        float32x4_t iu = vdupq_n_f32(v[j + 1]);
-        float32x4_t rn = vmulq_f32(rs[0], ru);
-        float32x4_t in = vmulq_f32(rs[0], iu);
-        rn = vfmsq_f32(rn, is[0], iu);
-        in = vfmaq_f32(in, is[0], ru);
-
-        j += 2;
-
-        for (unsigned l = 1; l < hsize; ++l) {
-          ru = vdupq_n_f32(v[j]);
-          iu = vdupq_n_f32(v[j + 1]);
-          rn = vfmaq_f32(rn, rs[l], ru);
-          in = vfmaq_f32(in, rs[l], iu);
-          rn = vfmsq_f32(rn, is[l], iu);
-          in = vfmaq_f32(in, is[l], ru);
-
-          j += 2;
-        }
-
-        vst1q_f32(p0 + xss[k], rn);
-        vst1q_f32(p0 + xss[k] + 4, in);
-      }
+      MultiplyMatrix<1u << H>(xss, v, rstate + 2 * ii);
     };
 
     uint64_t ms[H + 1];
