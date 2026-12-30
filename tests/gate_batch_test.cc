@@ -65,7 +65,43 @@ using Gates = PendingGateList<float>;
 using TestCircuit =
     Circuit<std::variant<Gate<float>, ControlledGate<float>, Measurement>>;
 
-TEST(PendingGateListTest, DisjointGatesCannotCrossCallbackBoundaries) {
+TEST(PendingGateListTest, RejectsUnsortedObservationTimes) {
+  const TestCircuit circuit{1, {GateHd<float>::Create(0, 0)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4, {2, 1});
+  ASSERT_TRUE(std::holds_alternative<CircuitError>(result));
+  EXPECT_EQ(std::get<CircuitError>(result),
+            CircuitError::kUnsortedObservationTimes);
+}
+
+TEST(PendingGateListTest, MeasuresBeforeObservingAtTheSameTime) {
+  const TestCircuit circuit{
+      2, {GateHd<float>::Create(1, 0), CreateMeasurement(2, {0}),
+          GateHd<float>::Create(2, 1), GateHd<float>::Create(3, 0)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4, {1, 2});
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  auto& gates = std::get<Gates>(result);
+
+  EXPECT_EQ(gates.OpenNextWindow(1), nullptr);
+  ASSERT_EQ(gates.Size(), 1);
+  EXPECT_EQ(gates[0].gate->time, 1);
+  gates.MarkWindowCompleted();
+
+  const auto* measurement = gates.OpenNextWindow(2);
+  ASSERT_NE(measurement, nullptr);
+  EXPECT_EQ(measurement->time, 2);
+  ASSERT_EQ(gates.Size(), 1);
+  EXPECT_EQ(gates[0].gate->time, 2);
+  gates.MarkWindowCompleted();
+  gates.MarkMeasurementCompleted();
+
+  EXPECT_EQ(gates.OpenNextWindow(2), nullptr);
+  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_EQ(gates.OpenNextWindow(), nullptr);
+  ASSERT_EQ(gates.Size(), 1);
+  EXPECT_EQ(gates[0].gate->time, 3);
+}
+
+TEST(PendingGateListTest, DisjointGatesCannotCrossObservationBoundaries) {
   const TestCircuit circuit{
       2, {GateHd<float>::Create(5, 0), GateHd<float>::Create(3, 1)}};
 
@@ -74,7 +110,7 @@ TEST(PendingGateListTest, DisjointGatesCannotCrossCallbackBoundaries) {
     auto result = Gates::FromCircuit(circuit, 6, 4, {time});
     ASSERT_TRUE(std::holds_alternative<CircuitError>(result));
     EXPECT_EQ(
-        std::get<CircuitError>(result), CircuitError::kCrossesMeasureTime);
+        std::get<CircuitError>(result), CircuitError::kCrossesObservation);
   }
 
   auto result = Gates::FromCircuit(circuit, 6, 4, {2, 6});
@@ -122,8 +158,7 @@ TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
     return pending;
   };
 
-  ASSERT_NE(gates.NextMeasurement(), nullptr);
-  gates.OpenWindowThrough(gates.NextMeasurement()->time);
+  ASSERT_NE(gates.OpenNextWindow(), nullptr);
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 1, 2, 3}));
   gates.MarkCompleted({{3, 1}, gates[3].target_mask | gates[1].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{0, 2}));
@@ -135,7 +170,7 @@ TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
   gates.MarkMeasurementCompleted();
   EXPECT_FALSE(gates.AllOperationsCompleted());
 
-  gates.OpenRemainingWindow();
+  gates.OpenNextWindow();
   EXPECT_EQ(times(), (std::vector<unsigned>{4}));
   gates.MarkWindowCompleted();
   EXPECT_TRUE(times().empty());
@@ -160,44 +195,43 @@ TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
   const unsigned expected_times[] = {0, 1, 2, 4};
   const std::size_t expected_sizes[] = {0, 1, 0, 1};
   for (std::size_t i = 0; i < 4; ++i) {
-    const auto* measurement = gates.NextMeasurement();
+    const auto* measurement = gates.OpenNextWindow();
     ASSERT_NE(measurement, nullptr);
     EXPECT_EQ(measurement->time, expected_times[i]);
     if (i == 1) EXPECT_EQ(measurement->qubits, (Qubits{2, 0}));
 
-    gates.OpenWindowThrough(measurement->time);
     EXPECT_EQ(gates.Size(), expected_sizes[i]);
     gates.MarkWindowCompleted();
     EXPECT_FALSE(gates.HasPendingGates());
     EXPECT_FALSE(gates.AllOperationsCompleted());
-    EXPECT_EQ(gates.NextMeasurement(), measurement);
+    EXPECT_EQ(gates.OpenNextWindow(), measurement);
     gates.MarkMeasurementCompleted();
   }
-  EXPECT_EQ(gates.NextMeasurement(), nullptr);
+  EXPECT_EQ(gates.OpenNextWindow(), nullptr);
   EXPECT_TRUE(gates.AllOperationsCompleted());
 }
 
-TEST(PendingGateListTest, RepeatedCallbacksDoNotReplayGates) {
+TEST(PendingGateListTest, RepeatedObservationsDoNotReplayGates) {
   const TestCircuit circuit{
       2, {GateHd<float>::Create(1, 0), GateHd<float>::Create(3, 1)}};
   auto result = Gates::FromCircuit(circuit, 6, 4, {0, 1, 1, 2});
   ASSERT_TRUE(std::holds_alternative<Gates>(result));
   auto& gates = std::get<Gates>(result);
 
-  gates.OpenWindowThrough(0);
+  gates.OpenNextWindow(0);
   EXPECT_FALSE(gates.HasPendingGates());
   EXPECT_FALSE(gates.AllOperationsCompleted());
-  gates.OpenWindowThrough(1);
+  gates.OpenNextWindow(1);
   ASSERT_EQ(gates.Size(), 1);
   EXPECT_EQ(gates[0].gate->time, 1);
   gates.MarkWindowCompleted();
 
-  gates.OpenWindowThrough(1);
+  gates.OpenNextWindow(1);
   EXPECT_FALSE(gates.HasPendingGates());
-  gates.OpenWindowThrough(2);
+  gates.OpenNextWindow(2);
   EXPECT_FALSE(gates.HasPendingGates());
   EXPECT_FALSE(gates.AllOperationsCompleted());
-  gates.OpenRemainingWindow();
+  gates.OpenNextWindow();
   ASSERT_EQ(gates.Size(), 1);
   EXPECT_EQ(gates[0].gate->time, 3);
 }

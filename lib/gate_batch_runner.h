@@ -42,11 +42,11 @@
 //   GateBatchRunner::Run
 //     SimulateCircuit
 //       PrepareSimulation          validate parameters, extract gates/boundaries
-//       ExecuteOperations          process measurements through a callback or end
+//       ExecuteOperations          run through an observation or circuit end
 //         ExecuteWindow            plan, place, build and execute active gates
 //           SimulateSingleTile     bypass planning when the state fits one tile
 //         Measure                  sample and collapse the full state
-//       RestoreIdentityQubitOrder  for State and callback overloads
+//       RestoreIdentityQubitOrder  for State and observer overloads
 //       FinishSimulation
 
 #ifndef GATE_BATCH_RUNNER_H_
@@ -152,10 +152,10 @@ class GateBatchRunner {
   using GateBatchPlanner = typename GateBatchAlgorithms::GateBatchPlanner;
   using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
 
-  template <typename MeasurementFunc>
-  using EnableIfMeasurementFunc = std::enable_if_t<
+  template <typename ObserverFunc>
+  using EnableIfObserverFunc = std::enable_if_t<
       std::is_invocable_v<
-          MeasurementFunc, unsigned, const StateSpace&, const State&>,
+          ObserverFunc, unsigned, const StateSpace&, const State&>,
       int>;
 
  public:
@@ -198,28 +198,27 @@ class GateBatchRunner {
                          measurement_results, QubitOrderOnExit::kKeepPermuted);
   }
 
-  // Allocates a zero-initialized state and invokes `measure(k, state_space,
+  // Allocates a zero-initialized state and invokes `observe(k, state_space,
   // state)` after all circuit operations at or before the final timestep (or
-  // each timestep in `times_to_measure_at`), with `state` in standard qubit
+  // each timestep in `observation_times`), with `state` in standard qubit
   // order.
-  template <typename Circuit, typename MeasurementFunc,
-            EnableIfMeasurementFunc<MeasurementFunc> = 0>
+  template <typename Circuit, typename ObserverFunc,
+            EnableIfObserverFunc<ObserverFunc> = 0>
   static bool Run(
       const Parameter& param, const Circuit& circuit,
-      MeasurementFunc measure) {
+      ObserverFunc observe) {
     if (circuit.ops.empty()) {
-      return Run(param, std::vector<unsigned>{}, circuit, std::move(measure));
+      return Run(param, std::vector<unsigned>{}, circuit, std::move(observe));
     }
     return Run(
-        param, {OpTime(circuit.ops.back())}, circuit, std::move(measure));
+        param, {OpTime(circuit.ops.back())}, circuit, std::move(observe));
   }
 
-  template <typename Circuit, typename MeasurementFunc,
-            EnableIfMeasurementFunc<MeasurementFunc> = 0>
+  template <typename Circuit, typename ObserverFunc,
+            EnableIfObserverFunc<ObserverFunc> = 0>
   static bool Run(
-      const Parameter& param,
-      const std::vector<unsigned>& times_to_measure_at,
-      const Circuit& circuit, MeasurementFunc measure) {
+      const Parameter& param, const std::vector<unsigned>& observation_times,
+      const Circuit& circuit, ObserverFunc observe) {
     const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
     State state = state_space.Create(circuit.num_qubits);
     if (state_space.IsNull(state)) {
@@ -229,9 +228,8 @@ class GateBatchRunner {
     state_space.SetStateZero(state);
     QubitLayout layout(circuit.num_qubits);
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
-    auto observe = [&](unsigned k) { measure(k, state_space, state); };
-    const StateObserver<decltype(observe)> observer{
-        times_to_measure_at, observe};
+    const StateObserver observer{
+        observation_times, [&](unsigned k) { observe(k, state_space, state); }};
     std::vector<MeasurementResult> ignored;
     return runner.SimulateCircuit(
         circuit, QubitOrderOnExit::kKeepPermuted, ignored, observer);
@@ -249,6 +247,10 @@ class GateBatchRunner {
     Callback observe;
   };
 
+  template <typename Callback>
+  StateObserver(const std::vector<unsigned>&, Callback)
+      -> StateObserver<Callback>;
+
   // Whether Run undoes the qubit permutation the batches leave behind.
   enum class QubitOrderOnExit { kRestoreIdentity, kKeepPermuted };
 
@@ -262,10 +264,7 @@ class GateBatchRunner {
       return false;
     }
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
-    auto ignore = [](unsigned) {};
-    const StateObserver<decltype(ignore)> no_observer{{}, ignore};
-    return runner.SimulateCircuit(circuit, order, measurement_results,
-                                  no_observer);
+    return runner.SimulateCircuit(circuit, order, measurement_results);
   }
 
   GateBatchRunner(
@@ -288,11 +287,11 @@ class GateBatchRunner {
     return false;
   }
 
-  template <typename Circuit, typename Callback>
+  template <typename Circuit, typename Callback = void (*)(unsigned)>
   bool SimulateCircuit(
       const Circuit& circuit, QubitOrderOnExit order,
       std::vector<MeasurementResult>& results,
-      const StateObserver<Callback>& observer) {
+      const StateObserver<Callback>& observer = {{}, [](unsigned) {}}) {
     auto pending_gates = PrepareSimulation(circuit, observer.times);
     if (!pending_gates) return false;
 
@@ -332,26 +331,18 @@ class GateBatchRunner {
     return std::get<PendingGateList>(std::move(result));
   }
 
-  // Run through the requested callback timestep, or drain the circuit.
+  // Execute through the observation time, or finish the circuit if omitted.
   bool ExecuteOperations(
       PendingGateList& pending_gates,
       std::vector<MeasurementResult>& measurement_results,
-      std::optional<unsigned> through_time = std::nullopt) {
-    while (const auto* measurement = pending_gates.NextMeasurement()) {
-      if (through_time && measurement->time > *through_time) break;
-
-      pending_gates.OpenWindowThrough(measurement->time);
+      std::optional<unsigned> observation_time = std::nullopt) {
+    while (true) {
+      const auto* measurement = pending_gates.OpenNextWindow(observation_time);
       if (!ExecuteWindow(pending_gates)) return false;
+      if (!measurement) return true;
       if (!Measure(*measurement, measurement_results)) return false;
       pending_gates.MarkMeasurementCompleted();
     }
-
-    if (through_time) {
-      pending_gates.OpenWindowThrough(*through_time);
-    } else {
-      pending_gates.OpenRemainingWindow();
-    }
-    return ExecuteWindow(pending_gates);
   }
 
   bool ValidateParameters() const {

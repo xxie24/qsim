@@ -164,11 +164,11 @@ struct ExecutableGate {
 // Result of circuit validation in PendingGateList::FromCircuit.
 enum class CircuitError {
   kOk,
-  kUnsortedMeasureTimes,
+  kUnsortedObservationTimes,
   kQubitOutOfRange,
   kQubitTimeOrder,
   kCrossesMeasurement,
-  kCrossesMeasureTime,
+  kCrossesObservation,
   kEmptyMeasurement,
   kMeasurementTimeOrder,
   kTooManyTargets,
@@ -180,16 +180,16 @@ inline const char* CircuitErrorMessage(CircuitError error) {
   switch (error) {
     case CircuitError::kOk:
       return "ok";
-    case CircuitError::kUnsortedMeasureTimes:
-      return "times_to_measure_at must be sorted";
+    case CircuitError::kUnsortedObservationTimes:
+      return "observation times must be sorted";
     case CircuitError::kQubitOutOfRange:
       return "a gate acts on a qubit outside the circuit";
     case CircuitError::kQubitTimeOrder:
       return "gates on a shared qubit must have strictly increasing times";
     case CircuitError::kCrossesMeasurement:
       return "a gate is scheduled before an earlier measurement";
-    case CircuitError::kCrossesMeasureTime:
-      return "a gate out of time order crosses a times_to_measure_at boundary";
+    case CircuitError::kCrossesObservation:
+      return "a gate out of time order crosses an observation boundary";
     case CircuitError::kEmptyMeasurement:
       return "a measurement has no qubits";
     case CircuitError::kMeasurementTimeOrder:
@@ -270,17 +270,16 @@ class PendingGateList {
   static std::variant<PendingGateList, CircuitError> FromCircuit(
       const Circuit& circuit, unsigned max_gate_qubits,
       unsigned max_controlled_gate_qubits,
-      const std::vector<unsigned>& times_to_measure_at = {},
+      const std::vector<unsigned>& observation_times = {},
       GateBatchStats* stats = nullptr) {
     const ScopedTimer timer(stats ? &stats->prepare_seconds : nullptr);
-    if (!std::is_sorted(
-            times_to_measure_at.begin(), times_to_measure_at.end())) {
-      return CircuitError::kUnsortedMeasureTimes;
+    if (!std::is_sorted(observation_times.begin(), observation_times.end())) {
+      return CircuitError::kUnsortedObservationTimes;
     }
 
     PendingGateList list;
     list.gates_.reserve(circuit.ops.size());
-    TimeOrder order(circuit.num_qubits, times_to_measure_at);
+    TimeOrder order(circuit.num_qubits, observation_times);
     auto gate_error = CircuitError::kOk;
     for (const auto& op : circuit.ops) {
       const auto* measurement = OpGetAlternative<Measurement>(op);
@@ -308,7 +307,7 @@ class PendingGateList {
     if (gate_error != CircuitError::kOk) return gate_error;
 
     list.OrderGatesByTimeStep();
-    list.OpenRemainingWindow();
+    list.gate_end_ = list.gates_.size();
     if (stats) stats->num_raw_gates = list.Size();
     return list;
   }
@@ -322,27 +321,29 @@ class PendingGateList {
     return begin()[i];
   }
 
-  const Measurement* NextMeasurement() const {
-    if (next_measurement_ == measurements_.size()) return nullptr;
-    return &measurements_[next_measurement_];
+  // Return the measurement ending this window, or nullptr if the window
+  // ends at an observation or circuit end. Measurements win ties.
+  const Measurement* OpenNextWindow(
+      std::optional<unsigned> observation_time = std::nullopt) {
+    const auto* measurement = NextMeasurement();
+    if (measurement &&
+        (!observation_time || measurement->time <= *observation_time)) {
+      OpenWindowThrough(measurement->time);
+      return measurement;
+    }
+
+    if (observation_time) {
+      OpenWindowThrough(*observation_time);
+    } else {
+      gate_end_ = gates_.size();
+    }
+    return nullptr;
   }
 
   void MarkMeasurementCompleted() {
     assert(NextMeasurement() != nullptr);
     ++next_measurement_;
   }
-
-  // Include every gate at this timestep, even if it followed a measurement
-  // on a disjoint qubit in the original circuit.
-  void OpenWindowThrough(unsigned time_step) {
-    gate_end_ = first_pending_;
-    while (gate_end_ < gates_.size() &&
-           gates_[gate_end_].gate->time <= time_step) {
-      ++gate_end_;
-    }
-  }
-
-  void OpenRemainingWindow() { gate_end_ = gates_.size(); }
 
   // An empty window can still be followed by gates or measurements.
   bool AllOperationsCompleted() const {
@@ -369,6 +370,19 @@ class PendingGateList {
   }
 
  private:
+  const Measurement* NextMeasurement() const {
+    if (next_measurement_ == measurements_.size()) return nullptr;
+    return &measurements_[next_measurement_];
+  }
+
+  void OpenWindowThrough(unsigned time_step) {
+    gate_end_ = first_pending_;
+    while (gate_end_ < gates_.size() &&
+           gates_[gate_end_].gate->time <= time_step) {
+      ++gate_end_;
+    }
+  }
+
   auto rbegin() {
     return std::make_reverse_iterator(gates_.begin() + gate_end_);
   }
@@ -379,8 +393,9 @@ class PendingGateList {
 
   // Check the original circuit order before sorting or remapping any gates.
   struct TimeOrder {
-    TimeOrder(unsigned num_qubits, const std::vector<unsigned>& callbacks)
-        : last_time(num_qubits), callbacks(callbacks) {}
+    TimeOrder(unsigned num_qubits,
+              const std::vector<unsigned>& observation_times)
+        : last_time(num_qubits), observation_times(observation_times) {}
 
     CircuitError Record(
         const BaseOperation& op, const ControlledGate<FP>* controlled,
@@ -395,11 +410,11 @@ class PendingGateList {
       // Disjoint operations can step backward within a measurement window.
       if (op.time < last_measurement) return CircuitError::kCrossesMeasurement;
       if (op.time < max_time) {
-        // The fuser treats both endpoints as callback boundaries.
-        const auto it =
-            std::lower_bound(callbacks.begin(), callbacks.end(), op.time);
-        if (it != callbacks.end() && *it <= max_time) {
-          return CircuitError::kCrossesMeasureTime;
+        // The fuser treats both endpoints as observation boundaries.
+        const auto it = std::lower_bound(
+            observation_times.begin(), observation_times.end(), op.time);
+        if (it != observation_times.end() && *it <= max_time) {
+          return CircuitError::kCrossesObservation;
         }
       }
       if (measurement) {
@@ -423,7 +438,7 @@ class PendingGateList {
     }
 
     std::vector<std::optional<unsigned>> last_time;
-    const std::vector<unsigned>& callbacks;
+    const std::vector<unsigned>& observation_times;
     unsigned max_time = 0;
     unsigned last_measurement = 0;
   };
