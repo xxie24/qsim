@@ -21,14 +21,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <optional>
-#include <thread>
 #include <vector>
-
-#if defined(__unix__) || defined(__APPLE__)
-#include <unistd.h>
-#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -43,28 +37,17 @@ namespace qsim {
 
 namespace gate_batch_internal {
 
-inline unsigned OnlineProcessors() {
-#if defined(_SC_NPROCESSORS_ONLN)
-  const long count = sysconf(_SC_NPROCESSORS_ONLN);
-  if (count > 0) return static_cast<unsigned>(count);
-#endif
-  return std::max(1u, std::thread::hardware_concurrency());
-}
-
-// Running two SMT threads on the same physical core across independent tiles
-// doubles the per-core working set and causes L2 cache thrashing. Clamp the
-// active worker count to the physical core count when SMT is enabled.
+// Leave thread placement to the OpenMP runtime and the caller.
 inline unsigned ActiveThreadCount(unsigned num_threads) {
-  if (num_threads <= 1) return num_threads;
-#if defined(_OPENMP) && _OPENMP >= 200805
+  if (num_threads == 0) return 0;  // Prepare() rejects an invalid request.
+#ifndef _OPENMP
+  return 1;
+#elif _OPENMP >= 200805
   // State-space loops divide work by the requested worker count.
-  num_threads = std::min(num_threads, unsigned(omp_get_thread_limit()));
+  return std::min(num_threads, unsigned(omp_get_thread_limit()));
+#else
+  return num_threads;
 #endif
-  unsigned smt = 0;
-  std::ifstream("/sys/devices/system/cpu/smt/active") >> smt;
-  const unsigned threads_per_core = smt ? 2 : 1;
-  const unsigned cores = std::max(1u, OnlineProcessors() / threads_per_core);
-  return std::min(num_threads, cores);
 }
 
 template <typename StateSpace>
@@ -154,9 +137,7 @@ class CpuGateBatchBackend {
             std::min(kLaneQubits + param.max_fused_size, num_qubits)),
         partition_(ChoosePartition(num_qubits, param.tile_qubits,
                                    active_threads_)),
-        state_data_(state.get()) {
-    LogThreadClamp(param.num_threads);
-  }
+        state_data_(state.get()) {}
 
   unsigned TileQubits() const { return partition_.tile_qubits; }
 
@@ -290,14 +271,6 @@ class CpuGateBatchBackend {
          ++tile_index) {
       ExecuteGatesOnTile(gates, tile_index);
     }
-  }
-
-  void LogThreadClamp(unsigned requested_threads) const {
-    if (verbosity_ == 0 || active_threads_ == requested_threads) return;
-    IO::messagef(
-        "gate-batch runner: using %u of %u requested threads "
-        "(physical core and OpenMP limits).\n",
-        active_threads_, requested_threads);
   }
 
   void LogTileSize() const {
