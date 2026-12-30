@@ -53,7 +53,7 @@ class GateBatchBuilder {
     for (const auto& [index, time] : ScheduleGates(plan)) {
       mapped.push_back(MapGate(pending_gates_[index], layout, time));
     }
-    return FuseAndConvert(mapped);
+    return FuseAndConvert(std::move(mapped));
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
@@ -65,7 +65,7 @@ class GateBatchBuilder {
     for (const auto& pending : pending_gates_) {
       mapped.push_back(MapGate(pending, layout, pending.gate->time));
     }
-    return FuseAndConvert(mapped);
+    return FuseAndConvert(std::move(mapped));
   }
 
  private:
@@ -108,7 +108,9 @@ class GateBatchBuilder {
 
     ControlledGate<FP> physical;
     static_cast<Gate<FP>&>(physical) = std::move(target);
-    MapControls(*pending.controlled_gate, layout, physical);
+    auto controls = MapControls(*pending.controlled_gate, layout);
+    physical.controlled_by = std::move(controls.qubits);
+    physical.cmask = controls.values;
     return physical;
   }
 
@@ -133,32 +135,29 @@ class GateBatchBuilder {
     return mapped;
   }
 
-  static void MapControls(
-      const ControlledGate<FP>& gate, const QubitLayout& layout,
-      ControlledGate<FP>& mapped) {
+  static Controls MapControls(
+      const ControlledGate<FP>& gate, const QubitLayout& layout) {
     // Index both masks by physical position so each control keeps its value
     // when we emit the controls in increasing order.
-    QubitMask controls = 0;
+    QubitMask positions = 0;
     QubitMask ones = 0;
     for (unsigned i = 0; i < gate.controlled_by.size(); ++i) {
       const auto position = layout.PhysicalPositionOf(gate.controlled_by[i]);
       const auto bit = QubitMask{1} << position;
-      controls |= bit;
+      positions |= bit;
       if (Contains(gate.cmask, i)) ones |= bit;
     }
 
-    mapped.cmask = 0;
-    mapped.controlled_by.reserve(gate.controlled_by.size());
-    ForEachQubit(controls, [&](unsigned position) {
-      if (Contains(ones, position)) {
-        mapped.cmask |= QubitMask{1} << mapped.controlled_by.size();
-      }
-      mapped.controlled_by.push_back(position);
+    Controls mapped;
+    mapped.qubits.reserve(gate.controlled_by.size());
+    ForEachQubit(positions, [&](unsigned position) {
+      mapped.Add(position, Contains(ones, position));
     });
+    return mapped;
   }
 
   std::optional<ExecutableBatch> FuseAndConvert(
-      const std::vector<MappedGate>& mapped) const {
+      std::vector<MappedGate> mapped) const {
     // The fuser tracks dependencies on targets and controls, including controls
     // above the tile. Only targets of ordinary gates enter fused matrices, so
     // those matrices still act entirely within the tile.
@@ -167,49 +166,30 @@ class GateBatchBuilder {
       return std::nullopt;
     }
 
-    // Controlled gates pass through the fuser as const pointers into
-    // mapped. Copy their data before the mapped gates expire.
-    ExecutableBatch executable;
-    executable.reserve(fused_ops.size());
+    ExecutableBatch batch;
+    batch.reserve(fused_ops.size());
     for (auto& operation : fused_ops) {
       if (auto* fused = OpGetAlternative<FusedGate<FP>>(operation)) {
-        executable.push_back(MakeExecutableGate(*fused));
+        assert(fused->qubits.empty() ||
+               fused->qubits.back() < zones_.tile_qubits);
+        batch.push_back({std::move(fused->qubits), std::move(fused->matrix),
+                         {}, {}});
       } else {
-        const auto* controlled =
-            OpGetAlternative<ControlledGate<FP>>(std::as_const(operation));
-        assert(controlled != nullptr);
-        executable.push_back(MakeExecutableGate(*controlled));
+        // The fuser returns each controlled gate once, by const pointer to
+        // its input. Move from the corresponding entry in our owned vector.
+        const auto* source = std::get<const MappedGate*>(operation);
+        auto& input = mapped[source - mapped.data()];
+        batch.push_back(MakeExecutableGate(std::get<ControlledGate<FP>>(input)));
       }
     }
-    return executable;
+    return batch;
   }
 
-  ExecutableGate<FP> MakeExecutableGate(FusedGate<FP>& fused) const {
-    // Fused qubits are sorted, so the last index determines tile containment.
-    assert(fused.qubits.empty() || fused.qubits.back() < zones_.tile_qubits);
-    ExecutableGate<FP> gate;
-    gate.qubits = std::move(fused.qubits);
-    gate.matrix = std::move(fused.matrix);
-    return gate;
-  }
-
-  // Split controls by physical position after remapping. The backend sees
-  // local control indices plus a predicate on the tile index.
-  ExecutableGate<FP> MakeExecutableGate(
-      const ControlledGate<FP>& controlled) const {
-    ExecutableGate<FP> gate;
-    gate.qubits = controlled.qubits;
-    gate.matrix = controlled.matrix;
-    for (unsigned i = 0; i < controlled.controlled_by.size(); ++i) {
-      const auto position = controlled.controlled_by[i];
-      const bool value = Contains(controlled.cmask, i);
-      if (position < zones_.tile_qubits) {
-        gate.local_controls.Add(position, value);
-      } else {
-        gate.external_controls.Add(position - zones_.tile_qubits, value);
-      }
-    }
-    return gate;
+  ExecutableGate<FP> MakeExecutableGate(ControlledGate<FP>& gate) const {
+    Controls local{std::move(gate.controlled_by), gate.cmask};
+    auto external = local.ExtractExternal(zones_.tile_qubits);
+    return {std::move(gate.qubits), std::move(gate.matrix),
+            std::move(local), std::move(external)};
   }
 
   const typename Fuser::Parameter& param_;
