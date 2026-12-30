@@ -14,28 +14,22 @@
 
 // Gate-batched cache-local simulation runner.
 //
-// The state vector is split into tiles of 2^tile_qubits amplitudes, small
-// enough to stay in cache. A gate can only run tile by tile when all of its
-// targets sit at low physical bit positions (below tile_qubits), so the runner
-// repeatedly picks a batch of gates, swaps their targets down into the tile,
-// and runs the whole batch over each tile in one pass over memory.
+// Each tile holds 2^tile_qubits amplitudes. When the state spans multiple
+// tiles, the runner plans a batch, moves its targets into the tile, and
+// applies the batch independently to each tile.
 //
-// Each logical qubit lives at a physical bit position of the amplitude index
-// (see QubitLayout). Positions are divided into three zones:
+// Physical positions in the amplitude index:
 //
 // 0           lane_qubits                         tile_qubits       num_qubits
 // | lane zone |            remap zone             | tile index bits |
 //
-//   lane zone   SIMD lanes; never remapped.
-//   remap zone  Remap slots. Before each batch, qubits the batch needs that sit
-//               above tile_qubits are swapped into slots held by qubits the
-//               batch does not need.
-//   tile index  Select which tile an amplitude belongs to; controls may stay
-//               here, but targets must be brought into the tile.
+// SIMD lanes stay fixed. Targets at or above tile_qubits swap into remap
+// slots occupied by qubits the batch does not target. Explicit controls can
+// stay in the tile index because their values are constant across a tile.
 //
-// The default planner computes each pending gate's backward causal cone,
-// packs compatible maximal cones into the remap slots, and selects the tile
-// maximizing retired gates minus an estimated swap cost.
+// The default planner packs compatible backward causal cones into candidate
+// tiles. It scores the gates each tile can run, rewarding multi-target gates
+// and charging for qubits that must move into the tile.
 //
 // Reading guide:
 //
@@ -162,10 +156,12 @@ class GateBatchRunner {
   struct Parameter : public Fuser::Parameter, public GateBatchBackend::Parameter {
     Parameter() { this->max_fused_size = 3; }
 
-    // Unset lets the backend choose; a set value is used as given.
+    // The CPU backend caps a requested width at the circuit size.
+    // Leave unset for automatic tile selection.
     std::optional<unsigned> tile_qubits;
     uint64_t seed = 1;
-    // Maximum number of ranked cones to try as seeds for packing one tile.
+    // Limit the number of ranked cones tried as seeds for one tile.
+    // Zero still tries the highest-ranked cone.
     unsigned max_packing_seeds = 64;
   };
 
@@ -198,10 +194,7 @@ class GateBatchRunner {
                          measurement_results, QubitOrderOnExit::kKeepPermuted);
   }
 
-  // Allocates a zero-initialized state and invokes `observe(k, state_space,
-  // state)` after all circuit operations at or before the final timestep (or
-  // each timestep in `observation_times`), with `state` in standard qubit
-  // order.
+  // Start in |0...0> and observe the final state of a nonempty circuit.
   template <typename Circuit, typename ObserverFunc,
             EnableIfObserverFunc<ObserverFunc> = 0>
   static bool Run(
@@ -214,6 +207,9 @@ class GateBatchRunner {
         param, {OpTime(circuit.ops.back())}, circuit, std::move(observe));
   }
 
+  // At each requested time, finish all gates and measurements through that
+  // time, restore logical qubit order, then call observe(k, state_space, state).
+  // Stop requesting observations once the circuit has finished.
   template <typename Circuit, typename ObserverFunc,
             EnableIfObserverFunc<ObserverFunc> = 0>
   static bool Run(

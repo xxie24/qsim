@@ -182,7 +182,7 @@ class CpuGateBatchBackend {
   void ApplySwaps(const std::vector<PositionSwap>& swaps) {
     if (swaps.empty()) return;
     if (stats_) stats_->num_swaps += swaps.size();
-    const auto timer = TimeBackendWork(&Stats::swap_seconds);
+    const ScopedTimer timer(stats_ ? &stats_->swap_seconds : nullptr);
     ApplyBitPairSwaps(
         state_data_, partition_.num_state_qubits, kLaneQubits, swaps,
         active_threads_);
@@ -196,7 +196,7 @@ class CpuGateBatchBackend {
       ++stats_->num_gate_batches;
       stats_->num_executable_gates += gates.size();
     }
-    const auto timer = TimeBackendWork(&Stats::gate_seconds);
+    const ScopedTimer timer(stats_ ? &stats_->gate_seconds : nullptr);
     if (partition_.num_tiles == 1) {
       ExecuteSingleTileBatch(gates);
     } else {
@@ -207,19 +207,21 @@ class CpuGateBatchBackend {
   template <typename RGen>
   typename StateSpace::MeasurementResult Measure(
       const Qubits& physical_qubits, RGen& rgen) const {
-    const auto timer = TimeBackendWork(&Stats::measure_seconds);
-    auto full_view = StateSpace::Create(state_data_, partition_.num_state_qubits);
+    const ScopedTimer timer(stats_ ? &stats_->measure_seconds : nullptr);
+    auto full_view =
+        StateSpace::Create(state_data_, partition_.num_state_qubits);
     StateSpace state_space(active_threads_);
     auto result = state_space.Measure(physical_qubits, rgen, full_view);
     if (stats_ && result.valid) ++stats_->num_measurements;
     return result;
   }
 
+  // CPU operations finish before returning to the runner.
   void Synchronize() const {}
 
  private:
   using TilePartition = gate_batch_internal::TilePartition<StateSpace>;
-  using Stats = gate_batch_internal::GateBatchStats;
+  using ScopedTimer = gate_batch_internal::ScopedTimer;
 
   static TilePartition ChoosePartition(
       unsigned num_qubits, std::optional<unsigned> requested,
@@ -233,11 +235,7 @@ class CpuGateBatchBackend {
     return partition;
   }
 
-  auto TimeBackendWork(double Stats::*seconds) const {
-    return gate_batch_internal::ScopedTimer(
-        stats_ ? &(stats_->*seconds) : nullptr, verbosity_ > 1 ? this : nullptr);
-  }
-
+  // MinSize(0) is one SIMD group, with two scalars per amplitude.
   static inline const unsigned kLaneQubits =
       std::log2(StateSpace::MinSize(0) / 2);
 
@@ -308,7 +306,7 @@ class CpuGateBatchBackend {
         static_cast<long long>(partition_.num_tiles), active_threads_);
   }
 
-  Stats* stats_;
+  gate_batch_internal::GateBatchStats* stats_;
   const unsigned verbosity_;
   const unsigned active_threads_;
   const unsigned min_tile_qubits_;

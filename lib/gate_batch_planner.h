@@ -97,7 +97,6 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
-#include <utility>
 #include <vector>
 
 #include "gate_batch.h"
@@ -172,7 +171,7 @@ class GateBatchPlanner {
 
   // On one wire, a diagonal gate can pass the diagonal gates since the
   // last non-diagonal gate. A non-diagonal gate must wait for both histories.
-  struct CausalHistory {
+  struct QubitHistory {
     QubitMask non_diagonal = 0;
     QubitMask diagonal = 0;
 
@@ -191,26 +190,26 @@ class GateBatchPlanner {
     }
   };
 
-  struct CausalCones {
-    std::array<CausalHistory, kMaxBitmaskQubits> history{};
+  struct ConeHistory {
+    std::array<QubitHistory, kMaxBitmaskQubits> wires{};
 
     QubitMask Advance(const PendingGate& gate) {
       // Gather dependencies from every wire touched by the gate.
       QubitMask cone = gate.target_mask;
       ForEachQubit(gate.all_mask, [&](unsigned q) {
-        cone |= history[q].RequiredTargets(gate.is_diagonal);
+        cone |= wires[q].RequiredTargets(gate.is_diagonal);
       });
       // Each wire inherits the complete cone, including dependencies
       // gathered from the other wires.
       ForEachQubit(gate.all_mask, [&](unsigned q) {
-        history[q].Record(cone, gate.is_diagonal);
+        wires[q].Record(cone, gate.is_diagonal);
       });
       return cone;
     }
   };
 
-  // Keep one mask per gate, including duplicates. Only multi-target gates
-  // earn the scoring bonus. Global phases have zero targets.
+  // Keep one mask per feasible gate so equal cones each contribute to the
+  // score. Global phases count as gates with no targets.
   struct FeasibleCones {
     std::vector<QubitMask> zero_or_one_target;
     std::vector<QubitMask> multi_target;
@@ -226,7 +225,7 @@ class GateBatchPlanner {
   };
 
   FeasibleCones CollectFeasibleCones() const {
-    CausalCones history;
+    ConeHistory history;
     FeasibleCones cones;
     for (const auto& gate : pending_gates_) {
       // Even a cone that exceeds capacity constrains later gates.
@@ -289,7 +288,7 @@ class GateBatchPlanner {
 
   static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
                           QubitMask resident) {
-    // A gate runs iff the tile covers its targets and all prerequisites.
+    // A gate can run when the tile contains its entire cone.
     const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
     const auto& basic = cones.zero_or_one_target;
     const auto& multi = cones.multi_target;

@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
-#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -52,37 +51,26 @@ struct GateBatchStats {
   double measure_seconds = 0.0;
 };
 
-// Pass a null counter to disable timing for standalone components.
-// A backend can synchronize before and after work to time actual execution.
-template <typename Backend = void>
+// Accumulate elapsed wall time. A null counter disables timing.
 class ScopedTimer {
  public:
-  explicit ScopedTimer(double* seconds, Backend* backend = nullptr)
-      : seconds_(seconds), backend_(backend) {
-    if (seconds_) start_ = Now();
-  }
+  explicit ScopedTimer(double* seconds)
+      : seconds_(seconds), start_(seconds ? GetTime() : 0) {}
 
   ~ScopedTimer() {
-    if (seconds_) *seconds_ += Now() - start_;
+    if (seconds_) *seconds_ += GetTime() - start_;
   }
 
   ScopedTimer(const ScopedTimer&) = delete;
   ScopedTimer& operator=(const ScopedTimer&) = delete;
 
  private:
-  double Now() const {
-    if constexpr (!std::is_void_v<Backend>) {
-      if (backend_) backend_->Synchronize();
-    }
-    return GetTime();
-  }
-
-  double* seconds_;
-  Backend* backend_;
-  double start_ = 0;
+  double* const seconds_;
+  const double start_;
 };
 
-// Bit q represents logical qubit q, independent of its physical position.
+// The planner uses logical qubit indices. The builder maps them to physical
+// positions before encoding controls for the backend.
 using QubitMask = std::uint64_t;
 
 inline QubitMask MakeQubitMask(const Qubits& qubits) {
@@ -331,7 +319,7 @@ class PendingGateList {
     }
     if (gate_error != CircuitError::kOk) return gate_error;
 
-    list.OrderGatesByTimeStep();
+    list.SortGatesByTime();
     list.gate_end_ = list.gates_.size();
     if (stats) stats->num_raw_gates = list.Size();
     return list;
@@ -346,8 +334,8 @@ class PendingGateList {
     return begin()[i];
   }
 
-  // Return the measurement ending this window, or nullptr if the window
-  // ends at an observation or circuit end. Measurements win ties.
+  // Include gates through the next measurement or observation, whichever
+  // comes first. Return the measurement if it is due, including on a tie.
   const Measurement* OpenNextWindow(
       std::optional<unsigned> observation_time = std::nullopt) {
     const auto* measurement = NextMeasurement();
@@ -489,7 +477,7 @@ class PendingGateList {
     return CircuitError::kOk;
   }
 
-  void OrderGatesByTimeStep() {
+  void SortGatesByTime() {
     std::stable_sort(
         gates_.begin(), gates_.end(), [](const auto& a, const auto& b) {
           return a.gate->time < b.gate->time;

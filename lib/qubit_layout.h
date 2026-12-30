@@ -22,6 +22,7 @@
 
 namespace qsim {
 
+// Both endpoints are physical bit positions in the amplitude index.
 struct PositionSwap {
   unsigned pos_a;
   unsigned pos_b;
@@ -70,8 +71,9 @@ class QubitLayout {
     std::swap(logical_to_physical_[qubit_a], logical_to_physical_[qubit_b]);
   }
 
-  // Returns one parallel round of disjoint swaps by reversing each cycle.
-  // Calling this in a loop restores the identity layout in at most 2 calls.
+  // Reverse each cycle in the layout and return the disjoint swaps to apply
+  // to the state. After one round only cycles of length two can remain.
+  // An empty result means the layout is already in logical order.
   std::vector<PositionSwap> StepTowardIdentity() {
     std::vector<PositionSwap> swaps;
     std::vector<char> visited(NumQubits(), 0);
@@ -109,6 +111,7 @@ class QubitLayout {
   std::vector<unsigned> physical_to_logical_;
 };
 
+// Read amplitudes by logical index without rearranging the stored state.
 template <typename State>
 struct QubitMappedState {
   explicit QubitMappedState(State&& state_storage)

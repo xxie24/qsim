@@ -79,9 +79,9 @@
 //
 // 3. Outer swaps: exchanging a pair of matrices (m0, m1)
 //
-// Any swap not placed in H_bits/L_bits swaps bits inside Outer_bits, mapping
-// matrix O to a partner matrix O'. For example, adding swap (6,7) with all
-// other Outer_bits held at 0:
+// Each outer swap exchanges two bits of O. Apply all outer swaps to
+// find the partner O'. For example, suppose (6,7) is an outer swap and
+// the other outer bits are zero.
 //
 //   q7 q6    O -> O'    Work
 //    0  0    0 -> 0     Transpose matrix 0 in place (col > row)
@@ -96,7 +96,7 @@
 // 4. Chunks and OpenMP parallelism
 //
 // Consecutive outer matrices are grouped into chunks of N matrices (a power
-// of two up to 256, keeping >= 4 chunks per thread) so every chunk reuses
+// of two up to 256, aiming for four chunks per thread) so each chunk reuses
 // one shared offset table.
 //
 // Because we skip m1 < m0 (O > O'), chunks near the front (small O) do more
@@ -120,7 +120,7 @@
 //          OpenMP distributes matrices O across threads
 //            Each thread gets paired chunks (c0, c1)
 //        Each chunk has N matrices (power of 2, <= 256)
-//               Each matrix is 2^L x 2^L elements
+//               Each matrix is 2^k x 2^k elements
 //                              │
 //           ┌──────────────────┼──────────────────┐
 //           ▼                  ▼                  ▼
@@ -298,7 +298,8 @@ struct SwapPartition {
   std::vector<PositionSwap> hl_pairs;
   std::vector<PositionSwap> outer_swaps;
 
-  // A 16 KiB region holds 2^11 float or 2^10 double complex amplitudes.
+  // A 16 KiB region holds 2^11 single-precision complex amplitudes
+  // or 2^10 double-precision amplitudes.
   static constexpr Position kLocalBits = sizeof(FP) == 4 ? 11 : 10;
 
   static bool IsCrossing(PositionSwap pair) {

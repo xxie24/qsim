@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -49,10 +48,9 @@ class GateBatchBuilder {
   std::optional<ExecutableBatch> Build(
       const GateBatchPlan& plan, const QubitLayout& layout) const {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
-    const auto schedule = ScheduleGates(plan);
     std::vector<MappedGate> mapped;
-    mapped.reserve(schedule.size());
-    for (const auto& [index, time] : schedule) {
+    mapped.reserve(plan.gate_indices.size());
+    for (const auto& [index, time] : ScheduleGates(plan)) {
       mapped.push_back(MapGate(pending_gates_[index], layout, time));
     }
     return FuseAndConvert(mapped);
@@ -78,7 +76,8 @@ class GateBatchBuilder {
     unsigned time;
   };
 
-  // Sort indices before mapping so the sort never moves gate matrices.
+  // Sort the schedule before constructing mapped gates. Stable sorting
+  // preserves the planner's order among gates in the same layer.
   std::vector<ScheduledGate> ScheduleGates(const GateBatchPlan& plan) const {
     std::vector<ScheduledGate> schedule;
     schedule.reserve(plan.gate_indices.size());
@@ -87,12 +86,12 @@ class GateBatchBuilder {
     // gates can share a layer.
     std::vector<unsigned> next_time(zones_.num_qubits, 0);
     for (std::size_t index : plan.gate_indices) {
-      const auto qubits = pending_gates_[index].all_mask;
+      const auto all_mask = pending_gates_[index].all_mask;
       unsigned time = 0;
-      ForEachQubit(qubits, [&](unsigned q) {
+      ForEachQubit(all_mask, [&](unsigned q) {
         time = std::max(time, next_time[q]);
       });
-      ForEachQubit(qubits, [&](unsigned q) { next_time[q] = time + 1; });
+      ForEachQubit(all_mask, [&](unsigned q) { next_time[q] = time + 1; });
       schedule.push_back({index, time});
     }
     std::stable_sort(
@@ -214,7 +213,7 @@ class GateBatchBuilder {
   }
 
   const typename Fuser::Parameter& param_;
-  const QubitZones& zones_;
+  const QubitZones zones_;
   const PendingGateList<FP>& pending_gates_;
   GateBatchStats* stats_;
 };
