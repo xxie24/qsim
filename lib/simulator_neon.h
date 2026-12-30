@@ -336,12 +336,33 @@ class SimulatorNEON final : public SimulatorBase {
       im[j] = vld1q_f32(data + offsets[j] + 4);
     }
 
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang loop unroll_count(2)
+#endif
     for (unsigned r = 0; r < Dim; ++r) {
       const auto* row = matrix + 2 * Dim * r;
       auto x = vmulq_n_f32(re[0], row[0]);
       auto y = vmulq_n_f32(re[0], row[1]);
       x = vfmsq_n_f32(x, im[0], row[1]);
       y = vfmaq_n_f32(y, im[0], row[0]);
+#if defined(__aarch64__)
+      // Two complex coefficients per register. Keep the same accumulation
+      // order as the original NEON matrix multiplication.
+      for (unsigned j = 1; j < Dim; ++j) {
+        const auto pair = vld1q_f32(row + 2 * (j & ~1u));
+        if (j & 1) {
+          x = vfmaq_laneq_f32(x, re[j], pair, 2);
+          y = vfmaq_laneq_f32(y, re[j], pair, 3);
+          x = vfmsq_laneq_f32(x, im[j], pair, 3);
+          y = vfmaq_laneq_f32(y, im[j], pair, 2);
+        } else {
+          x = vfmaq_laneq_f32(x, re[j], pair, 0);
+          y = vfmaq_laneq_f32(y, re[j], pair, 1);
+          x = vfmsq_laneq_f32(x, im[j], pair, 1);
+          y = vfmaq_laneq_f32(y, im[j], pair, 0);
+        }
+      }
+#else
       for (unsigned j = 1; j < Dim; ++j) {
         const auto real = row[2 * j];
         const auto imag = row[2 * j + 1];
@@ -350,6 +371,7 @@ class SimulatorNEON final : public SimulatorBase {
         x = vfmsq_n_f32(x, im[j], imag);
         y = vfmaq_n_f32(y, im[j], real);
       }
+#endif
       vst1q_f32(data + offsets[r], x);
       vst1q_f32(data + offsets[r] + 4, y);
     }
