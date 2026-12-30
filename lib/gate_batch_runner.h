@@ -229,10 +229,12 @@ class GateBatchRunner {
     state_space.SetStateZero(state);
     QubitLayout layout(circuit.num_qubits);
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
+    auto observe = [&](unsigned k) { measure(k, state_space, state); };
+    const StateObserver<decltype(observe)> observer{
+        times_to_measure_at, observe};
     std::vector<MeasurementResult> ignored;
     return runner.SimulateCircuit(
-        circuit, QubitOrderOnExit::kKeepPermuted, ignored, times_to_measure_at,
-        [&](unsigned k) { measure(k, state_space, state); });
+        circuit, QubitOrderOnExit::kKeepPermuted, ignored, observer);
   }
 
  private:
@@ -240,6 +242,12 @@ class GateBatchRunner {
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using QubitZones = gate_batch_internal::QubitZones;
   using CircuitError = gate_batch_internal::CircuitError;
+
+  template <typename Callback>
+  struct StateObserver {
+    const std::vector<unsigned>& times;
+    Callback observe;
+  };
 
   // Whether Run undoes the qubit permutation the batches leave behind.
   enum class QubitOrderOnExit { kRestoreIdentity, kKeepPermuted };
@@ -254,8 +262,10 @@ class GateBatchRunner {
       return false;
     }
     GateBatchRunner runner(param, circuit.num_qubits, state, layout);
-    return runner.SimulateCircuit(circuit, order, measurement_results, {},
-                                  [](unsigned) {});
+    auto ignore = [](unsigned) {};
+    const StateObserver<decltype(ignore)> no_observer{{}, ignore};
+    return runner.SimulateCircuit(circuit, order, measurement_results,
+                                  no_observer);
   }
 
   GateBatchRunner(
@@ -282,18 +292,18 @@ class GateBatchRunner {
   bool SimulateCircuit(
       const Circuit& circuit, QubitOrderOnExit order,
       std::vector<MeasurementResult>& results,
-      const std::vector<unsigned>& times_to_measure_at, Callback callback) {
-    auto pending_gates = PrepareSimulation(circuit, times_to_measure_at);
+      const StateObserver<Callback>& observer) {
+    auto pending_gates = PrepareSimulation(circuit, observer.times);
     if (!pending_gates) return false;
 
     const auto simulation_start = StartSimulationClock();
-    for (std::size_t k = 0; k < times_to_measure_at.size(); ++k) {
+    for (std::size_t k = 0; k < observer.times.size(); ++k) {
       if (pending_gates->AllOperationsCompleted()) break;
-      if (!ExecuteOperations(*pending_gates, results, times_to_measure_at[k])) {
+      if (!ExecuteOperations(*pending_gates, results, observer.times[k])) {
         return false;
       }
       RestoreIdentityQubitOrder();
-      callback(unsigned(k));
+      observer.observe(unsigned(k));
     }
 
     if (!ExecuteOperations(*pending_gates, results)) return false;
@@ -307,12 +317,12 @@ class GateBatchRunner {
   template <typename Circuit>
   std::optional<PendingGateList> PrepareSimulation(
       const Circuit& circuit,
-      const std::vector<unsigned>& times_to_measure_at) {
+      const std::vector<unsigned>& observation_times) {
     if (!ValidateParameters() || !backend_.Prepare()) return std::nullopt;
 
     auto result = PendingGateList::FromCircuit(
         circuit, GateBatchBackend::kMaxGateQubits,
-        GateBatchBackend::kMaxControlledGateQubits, times_to_measure_at, &stats_);
+        GateBatchBackend::kMaxControlledGateQubits, observation_times, &stats_);
     if (const auto* error = std::get_if<CircuitError>(&result)) {
       IO::errorf("qsim_gate_batch: %s.\n",
                  gate_batch_internal::CircuitErrorMessage(*error));
