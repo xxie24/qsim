@@ -35,40 +35,6 @@ namespace qsim {
 
 namespace gate_batch_internal {
 
-// Counters and timings reported by LogSimulationSummary.
-struct GateBatchStats {
-  unsigned num_gate_batches = 0;
-  unsigned num_restore_passes = 0;
-  unsigned num_raw_gates = 0;
-  unsigned num_swaps = 0;
-  unsigned num_executable_gates = 0;
-  unsigned num_measurements = 0;
-  double prepare_seconds = 0.0;
-  double plan_seconds = 0.0;
-  double swap_seconds = 0.0;
-  double fuse_seconds = 0.0;
-  double gate_seconds = 0.0;
-  double measure_seconds = 0.0;
-};
-
-// Accumulate elapsed wall time. A null counter disables timing.
-class ScopedTimer {
- public:
-  explicit ScopedTimer(double* seconds)
-      : seconds_(seconds), start_(seconds ? GetTime() : 0) {}
-
-  ~ScopedTimer() {
-    if (seconds_) *seconds_ += GetTime() - start_;
-  }
-
-  ScopedTimer(const ScopedTimer&) = delete;
-  ScopedTimer& operator=(const ScopedTimer&) = delete;
-
- private:
-  double* const seconds_;
-  const double start_;
-};
-
 // The planner uses logical qubit indices. The builder maps them to physical
 // positions before encoding controls for the backend.
 using QubitMask = std::uint64_t;
@@ -114,6 +80,40 @@ inline void ForEachQubit(QubitMask mask, Callback&& visit) {
   }
 }
 
+// Counters and timings reported by LogSimulationSummary.
+struct GateBatchStats {
+  unsigned num_gate_batches = 0;
+  unsigned num_restore_passes = 0;
+  unsigned num_raw_gates = 0;
+  unsigned num_swaps = 0;
+  unsigned num_executable_gates = 0;
+  unsigned num_measurements = 0;
+  double prepare_seconds = 0.0;
+  double plan_seconds = 0.0;
+  double swap_seconds = 0.0;
+  double fuse_seconds = 0.0;
+  double gate_seconds = 0.0;
+  double measure_seconds = 0.0;
+};
+
+// Accumulate elapsed wall time. A null counter disables timing.
+class ScopedTimer {
+ public:
+  explicit ScopedTimer(double* seconds)
+      : seconds_(seconds), start_(seconds ? GetTime() : 0) {}
+
+  ~ScopedTimer() {
+    if (seconds_) *seconds_ += GetTime() - start_;
+  }
+
+  ScopedTimer(const ScopedTimer&) = delete;
+  ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+ private:
+  double* const seconds_;
+  const double start_;
+};
+
 // The zone boundaries of the physical bit-position layout, fixed for the whole
 // run:
 //
@@ -125,66 +125,6 @@ struct QubitZones {
   unsigned num_qubits = 0;
 
   bool IsSingleTile() const { return tile_qubits == num_qubits; }
-};
-
-// Indices refer to the current pending window and expire at MarkCompleted().
-struct GateBatchPlan {
-  std::vector<std::size_t> gate_indices;
-  QubitMask target_mask = 0;  // Union of the gates' logical targets.
-
-  void AddGate(std::size_t index, QubitMask targets) {
-    gate_indices.push_back(index);
-    target_mask |= targets;
-  }
-};
-
-// Bit i of values is the required value at bit position qubits[i].
-struct Controls {
-  Qubits qubits;
-  uint64_t values = 0;
-
-  void Add(unsigned position, bool value) {
-    if (value) values |= uint64_t{1} << qubits.size();
-    qubits.push_back(position);
-  }
-
-  // Sorted controls inside the tile form a prefix. Keep that prefix and
-  // return the remaining controls in tile-index coordinates.
-  Controls ExtractExternal(unsigned tile_qubits) {
-    const auto first =
-        std::lower_bound(qubits.begin(), qubits.end(), tile_qubits);
-    if (first == qubits.end()) return {};
-
-    Controls external;
-    if (first == qubits.begin()) {
-      external.qubits.swap(qubits);
-    } else {
-      external.qubits.assign(first, qubits.end());
-      qubits.erase(first, qubits.end());
-    }
-    for (auto& q : external.qubits) q -= tile_qubits;
-
-    // Split the packed values at the same boundary as the positions.
-    external.values = values >> qubits.size();
-    values &= (uint64_t{1} << qubits.size()) - 1;
-    return external;
-  }
-
-  bool SatisfiedBy(uint64_t index) const {
-    for (unsigned i = 0; i < qubits.size(); ++i) {
-      if (Contains(index, qubits[i]) != Contains(values, i)) return false;
-    }
-    return true;
-  }
-};
-
-// Gate in physical qubit order, ready for the backend to apply to a tile.
-template <typename FP>
-struct ExecutableGate {
-  Qubits qubits;
-  Matrix<FP> matrix;
-  Controls local_controls;     // Bit positions in the offset within a tile.
-  Controls external_controls;  // Bit positions in the tile index.
 };
 
 // Result of circuit validation in PendingGateList::FromCircuit.
@@ -201,36 +141,6 @@ enum class CircuitError {
   kTooManyControlledTargets,
   kUnsupportedOperation,
 };
-
-inline const char* CircuitErrorMessage(CircuitError error) {
-  switch (error) {
-    case CircuitError::kOk:
-      return "ok";
-    case CircuitError::kUnsortedObservationTimes:
-      return "observation times must be sorted";
-    case CircuitError::kQubitOutOfRange:
-      return "a gate acts on a qubit outside the circuit";
-    case CircuitError::kQubitTimeOrder:
-      return "gates on a shared qubit must have strictly increasing times";
-    case CircuitError::kCrossesMeasurement:
-      return "a gate is scheduled before an earlier measurement";
-    case CircuitError::kCrossesObservation:
-      return "a gate out of time order crosses an observation boundary";
-    case CircuitError::kEmptyMeasurement:
-      return "a measurement has no qubits";
-    case CircuitError::kMeasurementTimeOrder:
-      return "a measurement is scheduled before an earlier gate";
-    case CircuitError::kTooManyTargets:
-      return "an ordinary gate has more target qubits than the backend "
-             "supports";
-    case CircuitError::kTooManyControlledTargets:
-      return "a controlled gate has more target qubits than the backend "
-             "supports";
-    case CircuitError::kUnsupportedOperation:
-      return "only gates, controlled gates, and measurements are supported";
-  }
-  return "invalid circuit";
-}
 
 // Check the original circuit order before sorting or remapping any gates.
 class TimeOrder {
@@ -329,6 +239,17 @@ struct PendingGate {
       }
     }
     return true;
+  }
+};
+
+// Indices refer to the current pending window and expire at MarkCompleted().
+struct GateBatchPlan {
+  std::vector<std::size_t> gate_indices;
+  QubitMask target_mask = 0;  // Union of the gates' logical targets.
+
+  void AddGate(std::size_t index, QubitMask targets) {
+    gate_indices.push_back(index);
+    target_mask |= targets;
   }
 };
 
@@ -505,6 +426,55 @@ class PendingGateList {
   std::vector<PendingGate> gates_;
   std::size_t first_pending_ = 0;
   std::size_t gate_end_ = 0;
+};
+
+// Bit i of values is the required value at bit position qubits[i].
+struct Controls {
+  Qubits qubits;
+  uint64_t values = 0;
+
+  void Add(unsigned position, bool value) {
+    if (value) values |= uint64_t{1} << qubits.size();
+    qubits.push_back(position);
+  }
+
+  // Sorted controls inside the tile form a prefix. Keep that prefix and
+  // return the remaining controls in tile-index coordinates.
+  Controls ExtractExternal(unsigned tile_qubits) {
+    const auto first =
+        std::lower_bound(qubits.begin(), qubits.end(), tile_qubits);
+    if (first == qubits.end()) return {};
+
+    Controls external;
+    if (first == qubits.begin()) {
+      external.qubits.swap(qubits);
+    } else {
+      external.qubits.assign(first, qubits.end());
+      qubits.erase(first, qubits.end());
+    }
+    for (auto& q : external.qubits) q -= tile_qubits;
+
+    // Split the packed values at the same boundary as the positions.
+    external.values = values >> qubits.size();
+    values &= (uint64_t{1} << qubits.size()) - 1;
+    return external;
+  }
+
+  bool SatisfiedBy(uint64_t index) const {
+    for (unsigned i = 0; i < qubits.size(); ++i) {
+      if (Contains(index, qubits[i]) != Contains(values, i)) return false;
+    }
+    return true;
+  }
+};
+
+// Gate in physical qubit order, ready for the backend to apply to a tile.
+template <typename FP>
+struct ExecutableGate {
+  Qubits qubits;
+  Matrix<FP> matrix;
+  Controls local_controls;     // Bit positions in the offset within a tile.
+  Controls external_controls;  // Bit positions in the tile index.
 };
 
 }  // namespace gate_batch_internal
