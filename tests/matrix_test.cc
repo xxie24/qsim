@@ -20,6 +20,79 @@
 
 namespace qsim {
 
+TEST(MatrixTest, PermutationKeepsUnitCoefficientsWithDifferentIndices) {
+  const Matrix<float> x{0, 0, 1, 0, 1, 0, 0, 0};
+  auto blocks = DecomposeMatrix(2, x);
+  ASSERT_TRUE(blocks);
+  ASSERT_EQ(blocks->size(), 2);
+  for (const auto& block : *blocks) {
+    ASSERT_EQ(block.inputs.size(), 1);
+    ASSERT_EQ(block.outputs.size(), 1);
+    EXPECT_EQ(block.inputs.front(), 1 - block.outputs.front());
+    EXPECT_EQ(block.matrix, (Matrix<float>{1, 0}));
+  }
+}
+
+TEST(MatrixTest, SkipsIdentityButKeepsPhase) {
+  Matrix<double> gate;
+  MatrixIdentity(4, gate);
+  auto identity = DecomposeMatrix(4, gate);
+  ASSERT_TRUE(identity);
+  EXPECT_TRUE(identity->empty());
+  gate[30] = 0;
+  gate[31] = 1;
+  auto blocks = DecomposeMatrix(4, gate);
+  ASSERT_TRUE(blocks);
+  ASSERT_EQ(blocks->size(), 1);
+  EXPECT_EQ(blocks->front().matrix, (Matrix<double>{0, 1}));
+  EXPECT_EQ(blocks->front().inputs, (std::vector<unsigned>{3}));
+}
+
+TEST(MatrixTest, ParityBlocksPreserveBasisOrder) {
+  Matrix<float> gate(32);
+  for (unsigned row = 0; row < 4; ++row) {
+    gate[2 * (4 * row + row)] = 0.6f;
+    gate[2 * (4 * row + (row ^ 3)) + 1] = 0.8f;
+  }
+  auto blocks = DecomposeMatrix(4, gate);
+  ASSERT_TRUE(blocks);
+  ASSERT_EQ(blocks->size(), 2);
+  EXPECT_EQ(blocks->front().inputs, (std::vector<unsigned>{0, 3}));
+  EXPECT_EQ(blocks->back().inputs, (std::vector<unsigned>{1, 2}));
+  for (const auto& block : *blocks) {
+    EXPECT_EQ(block.inputs, block.outputs);
+    EXPECT_EQ(
+        block.matrix, (Matrix<float>{0.6f, 0, 0, 0.8f, 0, 0.8f, 0.6f, 0}));
+  }
+  // A single tiny edge connects the two components.
+  gate[3] = 1e-20f;
+  EXPECT_FALSE(DecomposeMatrix(4, gate));
+}
+
+TEST(MatrixTest, MixedDimensionsWithIndependentInputAndOutputOrder) {
+  // A 3x3 reflection and a singleton with a different input and output.
+  Matrix<double> gate(32);
+  for (unsigned row = 0; row < 3; ++row) {
+    for (unsigned col = 0; col < 3; ++col) {
+      gate[2 * (4 * row + col + 1)] = (row == col ? 1.0 : 0.0) - 2.0 / 3;
+    }
+  }
+  gate[24] = 1;
+  auto blocks = DecomposeMatrix(4, gate);
+  ASSERT_TRUE(blocks);
+  ASSERT_EQ(blocks->size(), 2);
+  EXPECT_EQ(blocks->front().inputs, (std::vector<unsigned>{1, 2, 3}));
+  EXPECT_EQ(blocks->front().outputs, (std::vector<unsigned>{0, 1, 2}));
+  EXPECT_EQ(blocks->front().matrix.size(), 18);
+  EXPECT_EQ(blocks->back().inputs, (std::vector<unsigned>{0}));
+  EXPECT_EQ(blocks->back().outputs, (std::vector<unsigned>{3}));
+}
+
+TEST(MatrixTest, RectangularComponentUsesDenseFallback) {
+  const Matrix<float> gate{1, 0, 1, 0, 0, 0, 0, 0};
+  EXPECT_FALSE(DecomposeMatrix(2, gate));
+}
+
 TEST(MatrixTest, MatrixMultiply1) {
   Matrix<float> u1 = {1, 2, 3, 4, 5, 6, 7, 8};
   Matrix<float> m1 = {8, 7, 6, 5, 4, 3, 2, 1};

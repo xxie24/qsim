@@ -15,9 +15,12 @@
 #ifndef SIMULATOR_H_
 #define SIMULATOR_H_
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include "bits.h"
+#include "matrix.h"
 
 namespace qsim {
 
@@ -26,6 +29,102 @@ namespace qsim {
  */
 class SimulatorBase {
  protected:
+  static constexpr unsigned kMaxBlockQubits = 6;
+  static constexpr unsigned kMaxBlockSize = 1u << kMaxBlockQubits;
+
+  // Each group fixes the non-target bits. The lowest lane_bits positions
+  // belong to one SIMD register and are handled together by the kernel.
+  template <typename For, typename Function>
+  static void ForEachGroup(
+      const For& loop, unsigned num_qubits, const std::vector<unsigned>& qs,
+      unsigned lane_bits, const Function& apply) {
+    uint64_t free_mask =
+        (uint64_t{1} << num_qubits) - (uint64_t{1} << lane_bits);
+    for (auto q : qs) free_mask &= ~(uint64_t{1} << q);
+    const uint64_t groups = uint64_t{1} << (num_qubits - qs.size() - lane_bits);
+    const uint64_t span = std::min<uint64_t>(groups, 256);
+    loop.Run(groups / span, [&](unsigned, unsigned, uint64_t chunk) {
+      uint64_t base = bits::ExpandBits(chunk * span, num_qubits, free_mask);
+      for (uint64_t i = 0; i < span; ++i) {
+        apply(base);
+        // Increment only the free bits, carrying across target positions.
+        base = (base - free_mask) & free_mask;
+      }
+    });
+  }
+
+  // Matrix bit i addresses physical qubit qs[i]. At most six targets.
+  static void BlockOffsets(const std::vector<unsigned>& qs, uint64_t* offsets) {
+    offsets[0] = 0;
+    unsigned size = 1;
+    for (unsigned q : qs) {
+      for (unsigned i = 0; i < size; ++i) {
+        offsets[size + i] = offsets[i] | (uint64_t{1} << q);
+      }
+      size *= 2;
+    }
+  }
+
+  // General path for mixed sizes and permutations. Each high-qubit index
+  // selects a vector of real values followed by a vector of imaginary values.
+  template <unsigned LaneBits, typename StateSpace, typename For, typename FP>
+  static void ApplyBlocks(
+      const For& loop, const std::vector<unsigned>& qs,
+      const std::vector<MatrixBlock<FP>>& blocks,
+      typename StateSpace::State& state) {
+    if (blocks.empty() || qs.size() > kMaxBlockQubits) return;
+    if constexpr (LaneBits > 0) {
+      if (qs.empty() || qs.front() < LaneBits) {
+        return ApplyBlocks<0, StateSpace>(loop, qs, blocks, state);
+      }
+    }
+
+    constexpr unsigned lanes = 1u << LaneBits;
+    struct Amplitudes {
+      FP re[lanes], im[lanes];
+    };
+    uint64_t offsets[kMaxBlockSize];
+    BlockOffsets(qs, offsets);
+    ForEachGroup(loop, state.num_qubits(), qs, LaneBits, [&](uint64_t base) {
+      // Read all inputs first. A permutation may overwrite another input.
+      Amplitudes input[kMaxBlockSize];
+      for (const auto& block : blocks) {
+        for (unsigned i : block.inputs) {
+          const auto index = base | offsets[i];
+          if constexpr (lanes == 1) {
+            const auto value = StateSpace::GetAmpl(state, index);
+            input[i] = {{value.real()}, {value.imag()}};
+          } else {
+            const auto* data = state.get() + 2 * index;
+            std::copy_n(data, lanes, input[i].re);
+            std::copy_n(data + lanes, lanes, input[i].im);
+          }
+        }
+      }
+      for (const auto& block : blocks) {
+        const FP* coeff = block.matrix.data();
+        for (unsigned row : block.outputs) {
+          Amplitudes out = {};
+          for (unsigned col : block.inputs) {
+            const FP a = *coeff++, b = *coeff++;
+            for (unsigned l = 0; l < lanes; ++l) {
+              out.re[l] += a * input[col].re[l] - b * input[col].im[l];
+              out.im[l] += a * input[col].im[l] + b * input[col].re[l];
+            }
+          }
+          const auto index = base | offsets[row];
+          if constexpr (lanes == 1) {
+            StateSpace::SetAmpl(state, index, out.re[0], out.im[0]);
+          } else {
+            auto* data = state.get() + 2 * index;
+            std::copy_n(out.re, lanes, data);
+            std::copy_n(out.im, lanes, data + lanes);
+          }
+        }
+      }
+    });
+  }
+
   // The following template parameters are used for functions below.
   // H - the number of high (target) qubits.
   // L - the number of low (target) qubits.

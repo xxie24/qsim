@@ -50,6 +50,10 @@ struct Factory {
 
 TYPED_TEST_SUITE(SimulatorNEONTest, for_impl);
 
+TYPED_TEST(SimulatorNEONTest, ApplyGateBlocks) {
+  TestApplyGateBlocks(Factory<TypeParam>());
+}
+
 TYPED_TEST(SimulatorNEONTest, ApplyGate1) {
   TestApplyGate1(Factory<TypeParam>());
 }

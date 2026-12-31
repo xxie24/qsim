@@ -50,6 +50,10 @@ struct Factory {
 
 TYPED_TEST_SUITE(SimulatorAVXTest, for_impl);
 
+TYPED_TEST(SimulatorAVXTest, ApplyGateBlocks) {
+  TestApplyGateBlocks(Factory<TypeParam>());
+}
+
 TYPED_TEST(SimulatorAVXTest, ApplyGate1) {
   TestApplyGate1(Factory<TypeParam>());
 }

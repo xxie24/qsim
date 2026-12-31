@@ -16,6 +16,8 @@
 #define MATRIX_H_
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,108 @@ namespace qsim {
  */
 template <typename fp_type>
 using Matrix = std::vector<fp_type>;
+
+namespace detail {
+
+class UnionFind {
+ public:
+  explicit UnionFind(unsigned size) : parent_(size, -1) {}
+
+  unsigned Find(unsigned node) {
+    if (parent_[node] < 0) return node;
+    return parent_[node] = Find(parent_[node]);
+  }
+
+  void Unite(unsigned a, unsigned b) {
+    a = Find(a);
+    b = Find(b);
+    if (a == b) return;
+    if (parent_[a] > parent_[b]) std::swap(a, b);
+    parent_[a] += parent_[b];
+    parent_[b] = a;
+  }
+
+ private:
+  // Roots store the negative size of their component.
+  std::vector<int> parent_;
+};
+
+}  // namespace detail
+
+template <typename FP>
+struct MatrixBlock {
+  std::vector<unsigned> inputs;
+  std::vector<unsigned> outputs;
+  Matrix<FP> matrix;
+
+  bool IsCopy() const {
+    return inputs.size() == 1 && matrix[0] == 1 && matrix[1] == 0;
+  }
+};
+
+// Rows and columns are separate nodes. For X, the two edges connect
+// input 0 to output 1 and input 1 to output 0, giving two 1x1 blocks.
+// Return nullopt for dense fallback and an empty list for identity.
+template <typename FP>
+inline std::optional<std::vector<MatrixBlock<FP>>> DecomposeMatrix(
+    unsigned size, const Matrix<FP>& matrix) {
+  detail::UnionFind components(2 * size);
+  for (unsigned row = 0; row < size; ++row) {
+    for (unsigned col = 0; col < size; ++col) {
+      const unsigned pos = 2 * (row * size + col);
+      if (matrix[pos] != 0 || matrix[pos + 1] != 0) {
+        components.Unite(row, size + col);
+      }
+    }
+  }
+
+  std::vector<MatrixBlock<FP>> blocks;
+  std::vector<int> index(2 * size, -1);
+  auto block_for = [&](unsigned node) -> MatrixBlock<FP>& {
+    auto& i = index[components.Find(node)];
+    if (i < 0) {
+      i = blocks.size();
+      blocks.emplace_back();
+    }
+    return blocks[i];
+  };
+  for (unsigned i = 0; i < size; ++i) {
+    block_for(i).outputs.push_back(i);
+    block_for(size + i).inputs.push_back(i);
+  }
+  if (blocks.size() == 1 && size > 1) return std::nullopt;
+
+  for (auto& block : blocks) {
+    if (block.inputs.size() != block.outputs.size()) return std::nullopt;
+    for (unsigned row : block.outputs) {
+      for (unsigned col : block.inputs) {
+        const unsigned pos = 2 * (row * size + col);
+        block.matrix.push_back(matrix[pos]);
+        block.matrix.push_back(matrix[pos + 1]);
+      }
+    }
+  }
+
+  // Each diagonal entry of an identity forms a separate component.
+  auto identity = [](const MatrixBlock<FP>& b) {
+    return b.IsCopy() && b.inputs == b.outputs;
+  };
+  blocks.erase(
+      std::remove_if(blocks.begin(), blocks.end(), identity), blocks.end());
+  return blocks;
+}
+
+// Lane targets require shuffles. Retain the dense vectorized kernel for
+// these gates instead of unpacking the state into individual amplitudes.
+template <typename FP>
+inline std::optional<std::vector<MatrixBlock<FP>>> PrepareGateBlocks(
+    const std::vector<unsigned>& qubits, const Matrix<FP>& matrix,
+    unsigned lanes) {
+  if (qubits.empty() || (uint64_t{1} << qubits.front()) < lanes) {
+    return std::nullopt;
+  }
+  return DecomposeMatrix(1u << qubits.size(), matrix);
+}
 
 /**
  * Sets all matrix elements to zero.
