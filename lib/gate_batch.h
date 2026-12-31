@@ -475,6 +475,7 @@ struct ExecutableGate {
   Matrix<FP> matrix;
   Controls local_controls;     // Bit positions in the offset within a tile.
   Controls external_controls;  // Bit positions in the tile index.
+  std::vector<MatrixBlock<FP>> blocks = {};
 };
 
 }  // namespace gate_batch_internal

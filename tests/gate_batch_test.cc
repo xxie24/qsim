@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <complex>
 #include <cstddef>
 #include <variant>
 #include <vector>
@@ -28,6 +29,8 @@
 #include "../lib/io.h"
 #include "../lib/qubit_layout.h"
 #include "../lib/qubit_swap.h"
+#include "../lib/seqfor.h"
+#include "../lib/simulator_basic.h"
 
 namespace qsim {
 namespace gate_batch_internal {
@@ -87,6 +90,60 @@ TEST(QubitSwapTest, PreservesDoublePrecision) { CheckQubitSwaps<double>(); }
 using Gates = PendingGateList<float>;
 using TestCircuit =
     Circuit<std::variant<Gate<float>, ControlledGate<float>, Measurement>>;
+
+TEST(GateBatchBuilderTest, KeepsFusedBlocksInOneGate) {
+  // CZ followed by H on q4 gives two blocks, H and HZ.
+  const TestCircuit circuit{
+      6, {GateCZ<float>::Create(0, 2, 4), GateHd<float>::Create(1, 4)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4);
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  const auto& pending = std::get<Gates>(result);
+  using Fuser = MultiQubitGateFuser<IO>;
+  Fuser::Parameter param;
+  param.max_fused_size = 2;
+  GateBatchBuilder<float, Fuser> builder(param, {2, 6, 6}, pending);
+  auto gates = builder.BuildSingleTile(QubitLayout(6));
+  ASSERT_TRUE(gates);
+  ASSERT_EQ(gates->size(), 1);
+  const auto& gate = gates->front();
+  EXPECT_EQ(gate.qubits, (Qubits{2, 4}));
+  EXPECT_TRUE(gate.local_controls.qubits.empty());
+  ASSERT_EQ(gate.blocks.size(), 2);
+  EXPECT_EQ(gate.blocks[0].inputs, (Qubits{0, 2}));
+  EXPECT_EQ(gate.blocks[1].inputs, (Qubits{1, 3}));
+}
+
+TEST(GateBatchBuilderTest, AppliesPermutationAcrossNonAdjacentQubits) {
+  const TestCircuit circuit{14, {GateSwap<float>::Create(0, 1, 4)}};
+  auto result = Gates::FromCircuit(circuit, 6, 4);
+  ASSERT_TRUE(std::holds_alternative<Gates>(result));
+  const auto& pending = std::get<Gates>(result);
+  using Fuser = MultiQubitGateFuser<IO>;
+  Fuser::Parameter param;
+  GateBatchBuilder<float, Fuser> builder(param, {0, 14, 14}, pending);
+  auto gates = builder.BuildSingleTile(QubitLayout(14));
+  ASSERT_TRUE(gates);
+  ASSERT_EQ(gates->size(), 1);
+  ASSERT_EQ(gates->front().blocks.size(), 2);
+
+  using Backend = CpuGateBatchBackend<IO, SimulatorBasic<SequentialFor>>;
+  struct Options {
+    unsigned num_threads = 3;
+    unsigned max_fused_size = 2;
+    unsigned verbosity = 0;
+    unsigned tile_qubits = 14;
+  } options;
+  auto space = Backend::CreateStateSpace(options);
+  auto state = space.Create(14);
+  space.SetAllZeros(state);
+  space.SetAmpl(state, 2, 0.6f, 0);
+  space.SetAmpl(state, 16, 0, 0.8f);
+  Backend backend(options, 14, state);
+  ASSERT_TRUE(backend.Prepare());
+  backend.ExecuteBatch(*gates);
+  EXPECT_EQ(space.GetAmpl(state, 2), std::complex<float>(0, 0.8f));
+  EXPECT_EQ(space.GetAmpl(state, 16), std::complex<float>(0.6f, 0));
+}
 
 TEST(GateBatchBuilderTest, LocalControlsDoNotAffectTileSelection) {
   const auto x = GateX<float>::Create(0, 1);
