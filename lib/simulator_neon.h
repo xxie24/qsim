@@ -358,10 +358,22 @@ class SimulatorNEON final : public SimulatorBase {
 #endif
     for (unsigned r = 0; r < Dim; ++r) {
       const auto* row = matrix + 2 * Dim * r;
-      auto x = vmulq_n_f32(re[0], row[0]);
-      auto y = vmulq_n_f32(re[0], row[1]);
-      x = vfmsq_n_f32(x, im[0], row[1]);
-      y = vfmaq_n_f32(y, im[0], row[0]);
+      float32x4_t x, y;
+#if defined(__aarch64__)
+      if constexpr (Dim >= 2) {
+        const auto pair = vld1q_f32(row);
+        x = vmulq_laneq_f32(re[0], pair, 0);
+        y = vmulq_laneq_f32(re[0], pair, 1);
+        x = vfmsq_laneq_f32(x, im[0], pair, 1);
+        y = vfmaq_laneq_f32(y, im[0], pair, 0);
+      } else
+#endif
+      {
+        x = vmulq_n_f32(re[0], row[0]);
+        y = vmulq_n_f32(re[0], row[1]);
+        x = vfmsq_n_f32(x, im[0], row[1]);
+        y = vfmaq_n_f32(y, im[0], row[0]);
+      }
 #if defined(__aarch64__)
       // Two complex coefficients per register. Keep the same accumulation
       // order as the original NEON matrix multiplication.
