@@ -117,8 +117,8 @@ class SimulatorBase {
   }
 
   template <
-      unsigned Dim, unsigned LaneBits, typename For, typename FP,
-      typename State>
+      unsigned Dim, unsigned LaneBits, typename Kernel, typename For,
+      typename FP, typename State>
   static void ApplyEqualBlocks(
       const For& loop, const std::vector<unsigned>& qs,
       const std::vector<MatrixBlock<FP>>& blocks, State& state) {
@@ -131,7 +131,7 @@ class SimulatorBase {
     ForEachGroup(loop, state.num_qubits(), qs, LaneBits, [&](uint64_t base) {
       const auto* rows = scalar_offsets;
       for (const auto& block : blocks) {
-        MultiplyBlock<Dim, 1u << LaneBits>(
+        Kernel::template MultiplyBlock<Dim, 1u << LaneBits>(
             rows, block.matrix.data(), state.get() + 2 * base);
         rows += Dim;
       }
@@ -140,7 +140,9 @@ class SimulatorBase {
 
   // Equal-size blocks with matching inputs and outputs can be multiplied
   // independently. Other mappings must snapshot all inputs before writing.
-  template <unsigned LaneBits, typename StateSpace, typename For, typename FP>
+  template <
+      unsigned LaneBits, typename StateSpace, typename Kernel = SimulatorBase,
+      typename For, typename FP>
   static void ApplyBlocks(
       const For& loop, const std::vector<unsigned>& qs,
       const std::vector<MatrixBlock<FP>>& blocks,
@@ -160,17 +162,17 @@ class SimulatorBase {
     }
     switch (dim) {
       case 1:
-        return ApplyEqualBlocks<1, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<1, LaneBits, Kernel>(loop, qs, blocks, state);
       case 2:
-        return ApplyEqualBlocks<2, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<2, LaneBits, Kernel>(loop, qs, blocks, state);
       case 4:
-        return ApplyEqualBlocks<4, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<4, LaneBits, Kernel>(loop, qs, blocks, state);
       case 8:
-        return ApplyEqualBlocks<8, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<8, LaneBits, Kernel>(loop, qs, blocks, state);
       case 16:
-        return ApplyEqualBlocks<16, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<16, LaneBits, Kernel>(loop, qs, blocks, state);
       case 32:
-        return ApplyEqualBlocks<32, LaneBits>(loop, qs, blocks, state);
+        return ApplyEqualBlocks<32, LaneBits, Kernel>(loop, qs, blocks, state);
       default:
         return ApplyGeneralBlocks<LaneBits, StateSpace>(
             loop, qs, blocks, state);

@@ -42,7 +42,7 @@ class SimulatorNEON final : public SimulatorBase {
   void ApplyGate(
       const std::vector<unsigned>& qs, const GateBlocks& blocks,
       State& state) const {
-    ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
+    ApplyBlocks<2, StateSpace, BlockKernel>(for_, qs, blocks, state);
   }
 
   /**
@@ -332,6 +332,16 @@ class SimulatorNEON final : public SimulatorBase {
   }
 
  private:
+  // Reuse the dense high-qubit product for independent blocks.
+  struct BlockKernel {
+    template <unsigned Dim, unsigned Lanes>
+    static void MultiplyBlock(const uint64_t* offsets, const fp_type* matrix,
+                              fp_type* data) {
+      static_assert(Lanes == 4);
+      MultiplyMatrix<Dim>(offsets, matrix, data);
+    }
+  };
+
   // Each offset addresses four real values followed by four imaginary
   // values. Read all inputs before overwriting any of them.
   template <unsigned Dim>
