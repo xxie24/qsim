@@ -743,7 +743,7 @@ cuda_library(
 cc_library(
     name = "simulator_base",
     hdrs = ["simulator.h"],
-    deps = [":bits"],
+    deps = [":bits", ":matrix"],
 )
 
 cc_library(

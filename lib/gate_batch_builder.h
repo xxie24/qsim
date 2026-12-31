@@ -172,8 +172,7 @@ class GateBatchBuilder {
       if (auto* fused = OpGetAlternative<FusedGate<FP>>(operation)) {
         assert(fused->qubits.empty() ||
                fused->qubits.back() < zones_.tile_qubits);
-        batch.push_back({std::move(fused->qubits), std::move(fused->matrix),
-                         {}, {}});
+        AppendFusedGate(*fused, batch);
       } else {
         // The fuser returns each controlled gate once, by const pointer to
         // its input. Move from the corresponding entry in our owned vector.
@@ -183,6 +182,17 @@ class GateBatchBuilder {
       }
     }
     return batch;
+  }
+
+  // Decompose once after fusion. All tiles reuse the same blocks.
+  void AppendFusedGate(FusedGate<FP>& gate, ExecutableBatch& batch) const {
+    auto blocks = PrepareGateBlocks(gate.qubits, gate.matrix,
+                                    1u << zones_.lane_qubits);
+    if (!blocks) {
+      batch.push_back({std::move(gate.qubits), std::move(gate.matrix), {}, {}});
+    } else if (!blocks->empty()) {
+      batch.push_back({std::move(gate.qubits), {}, {}, {}, std::move(*blocks)});
+    }
   }
 
   ExecutableGate<FP> MakeExecutableGate(ControlledGate<FP>& gate) const {

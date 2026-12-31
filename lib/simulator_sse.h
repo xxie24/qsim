@@ -36,9 +36,16 @@ class SimulatorSSE final : public SimulatorBase {
   using StateSpace = StateSpaceSSE<For>;
   using State = typename StateSpace::State;
   using fp_type = typename StateSpace::fp_type;
+  using GateBlocks = std::vector<MatrixBlock<fp_type>>;
 
   template <typename... ForArgs>
   explicit SimulatorSSE(ForArgs&&... args) : for_(args...) {}
+
+  void ApplyGate(
+      const std::vector<unsigned>& qs, const GateBlocks& blocks,
+      State& state) const {
+    ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
+  }
 
   /**
    * Applies a gate using SSE instructions.

@@ -344,6 +344,8 @@ cc_test(
         "//lib:gates_qsim",
         "//lib:io",
         "//lib:run_qsim_gate_batch",
+        "//lib:seqfor",
+        "//lib:simulator_basic",
         "@com_google_googletest//:gtest_main",
     ],
 )

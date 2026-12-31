@@ -15,6 +15,7 @@
 #ifndef GATE_APPL_H_
 #define GATE_APPL_H_
 
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,17 @@
 #include "operation_base.h"
 
 namespace qsim {
+
+namespace detail {
+
+template <typename Simulator, typename = void>
+struct SupportsGateBlocks : std::false_type {};
+
+template <typename Simulator>
+struct SupportsGateBlocks<
+    Simulator, std::void_t<typename Simulator::GateBlocks>> : std::true_type {};
+
+}  // namespace detail
 
 /**
  * Applies the given operation to the simulator state. Ignores measurement
@@ -40,6 +52,12 @@ inline void ApplyGate(const Simulator& simulator, const Operation& op,
   if (const auto* pg = OpGetAlternative<Gate<FP>>(op)) {
     simulator.ApplyGate(pg->qubits, pg->matrix.data(), state);
   } else if (const auto* pg = OpGetAlternative<FusedGate<FP>>(op)) {
+    if constexpr (detail::SupportsGateBlocks<Simulator>::value) {
+      if (auto blocks = PrepareGateBlocks(
+              pg->qubits, pg->matrix, Simulator::SIMDRegisterSize())) {
+        return simulator.ApplyGate(pg->qubits, *blocks, state);
+      }
+    }
     simulator.ApplyGate(pg->qubits, pg->matrix.data(), state);
   } else if (const auto* pg = OpGetAlternative<ControlledGate<FP>>(op)) {
     simulator.ApplyControlledGate(pg->qubits, pg->controlled_by,

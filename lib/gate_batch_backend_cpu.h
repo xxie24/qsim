@@ -226,7 +226,9 @@ class CpuGateBatchBackend {
     if (!gate.external_controls.SatisfiedBy(tile_index)) return;
 
     const auto& local = gate.local_controls;
-    if (local.qubits.empty()) {
+    if (!gate.blocks.empty()) {
+      simulator.ApplyGate(gate.qubits, gate.blocks, view);
+    } else if (local.qubits.empty()) {
       simulator.ApplyGate(gate.qubits, gate.matrix.data(), view);
     } else {
       simulator.ApplyControlledGate(

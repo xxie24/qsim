@@ -34,6 +34,77 @@
 namespace qsim {
 
 template <typename Factory>
+void TestApplyGateBlocks(const Factory& factory) {
+  using FP = typename Factory::Simulator::fp_type;
+  auto space = factory.CreateStateSpace();
+  auto simulator = factory.CreateSimulator();
+  constexpr unsigned n = 14;
+  auto dense = space.Create(n);
+  auto split = space.Create(n);
+  auto check = [&](const Qubits& qs, const Matrix<FP>& matrix) {
+    auto blocks = DecomposeMatrix(1u << qs.size(), matrix);
+    ASSERT_TRUE(blocks);
+    for (unsigned i = 0; i < (1u << n); ++i) {
+      const FP re = FP(i % 31) / 32;
+      const FP im = FP(i % 23) / 32;
+      space.SetAmpl(dense, i, re, im);
+      space.SetAmpl(split, i, re, im);
+    }
+    simulator.ApplyGate(qs, matrix.data(), dense);
+    simulator.ApplyGate(qs, *blocks, split);
+    for (unsigned i = 0; i < (1u << n); ++i) {
+      ASSERT_NEAR(
+          std::abs(space.GetAmpl(dense, i) - space.GetAmpl(split, i)), 0, 1e-6)
+          << i;
+    }
+  };
+
+  // Both in-lane and high-bit permutations must read the old inputs.
+  const auto swap = GateSwap<FP>::Create(0, 0, 1);
+  check({0, 8}, swap.matrix);
+  check({4, 12}, swap.matrix);
+
+  // Even and odd parity each form one independent 2x2 product.
+  Matrix<FP> parity(32);
+  for (unsigned r = 0; r < 4; ++r) {
+    parity[2 * (4 * r + r)] = FP(0.6);
+    parity[2 * (4 * r + (r ^ 3)) + 1] = FP(0.8);
+  }
+  check({5, 9}, parity);
+
+  // Interleave two reflections on alternating indices, multiplying the
+  // odd block by i. Cover 4x4 through 32x32 with nonadjacent targets.
+  Qubits targets = {4, 6};
+  for (unsigned dim = 4; dim <= 32; dim *= 2) {
+    targets.push_back(targets.back() + 1);
+    const unsigned size = 2 * dim;
+    Matrix<FP> matrix(2 * size * size);
+    for (unsigned r = 0; r < size; ++r) {
+      for (unsigned c = r % 2; c < size; c += 2) {
+        matrix[2 * (r * size + c) + r % 2] = FP(r == c) - FP(2) / dim;
+      }
+    }
+    check(targets, matrix);
+  }
+
+  // A 3x3 reflection and a singleton with different input/output indices.
+  Matrix<FP> mixed(32);
+  for (unsigned r = 0; r < 3; ++r) {
+    for (unsigned c = 0; c < 3; ++c) {
+      mixed[2 * (4 * r + c + 1)] = FP(r == c) - FP(2) / 3;
+    }
+  }
+  mixed[24] = 1;
+  check({4, 11}, mixed);
+  Matrix<FP> identity;
+  MatrixIdentity(4, identity);
+  check({4, 11}, identity);
+  identity[31] = 1;
+  identity[30] = 0;
+  check({4, 11}, identity);
+}
+
+template <typename Factory>
 void TestApplyGate1(const Factory& factory) {
   unsigned num_qubits = 1;
 

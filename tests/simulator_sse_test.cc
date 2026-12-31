@@ -50,6 +50,10 @@ struct Factory {
 
 TYPED_TEST_SUITE(SimulatorSSETest, for_impl);
 
+TYPED_TEST(SimulatorSSETest, ApplyGateBlocks) {
+  TestApplyGateBlocks(Factory<TypeParam>());
+}
+
 TYPED_TEST(SimulatorSSETest, ApplyGate1) {
   TestApplyGate1(Factory<TypeParam>());
 }
