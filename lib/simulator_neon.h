@@ -39,37 +39,10 @@ class SimulatorNEON final : public SimulatorBase {
   template <typename... ForArgs>
   explicit SimulatorNEON(ForArgs&&... args) : for_(args...) {}
 
-  // All blocks share one traversal. An in-place product is safe only when
-  // its output cannot overwrite another block's input.
   void ApplyGate(
       const std::vector<unsigned>& qs, const GateBlocks& blocks,
       State& state) const {
-    if (blocks.empty() || qs.size() > kMaxBlockQubits) return;
-    if (qs.empty() || qs.front() < 2) {
-      return ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
-    }
-    const auto dim = blocks.front().inputs.size();
-    for (const auto& block : blocks) {
-      if (block.inputs != block.outputs || block.inputs.size() != dim) {
-        return ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
-      }
-    }
-    switch (dim) {
-      case 1:
-        return ApplyEqualBlocks<1>(qs, blocks, state);
-      case 2:
-        return ApplyEqualBlocks<2>(qs, blocks, state);
-      case 4:
-        return ApplyEqualBlocks<4>(qs, blocks, state);
-      case 8:
-        return ApplyEqualBlocks<8>(qs, blocks, state);
-      case 16:
-        return ApplyEqualBlocks<16>(qs, blocks, state);
-      case 32:
-        return ApplyEqualBlocks<32>(qs, blocks, state);
-      default:
-        return ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
-    }
+    ApplyBlocks<2, StateSpace>(for_, qs, blocks, state);
   }
 
   /**
@@ -409,26 +382,6 @@ class SimulatorNEON final : public SimulatorBase {
       vst1q_f32(data + offsets[r], x);
       vst1q_f32(data + offsets[r] + 4, y);
     }
-  }
-
-  template <unsigned Dim>
-  void ApplyEqualBlocks(
-      const std::vector<unsigned>& qs, const GateBlocks& blocks,
-      State& state) const {
-    uint64_t offsets[kMaxBlockSize], scalar_offsets[kMaxBlockSize];
-    BlockOffsets(qs, offsets);
-    unsigned index = 0;
-    for (const auto& block : blocks) {
-      for (unsigned i : block.inputs) scalar_offsets[index++] = 2 * offsets[i];
-    }
-    ForEachGroup(for_, state.num_qubits(), qs, 2, [&](uint64_t base) {
-      const auto* row_offsets = scalar_offsets;
-      for (const auto& block : blocks) {
-        MultiplyMatrix<Dim>(
-            row_offsets, block.matrix.data(), state.get() + 2 * base);
-        row_offsets += Dim;
-      }
-    });
   }
 
   template <unsigned H>

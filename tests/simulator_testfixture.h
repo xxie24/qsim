@@ -72,6 +72,21 @@ void TestApplyGateBlocks(const Factory& factory) {
   }
   check({5, 9}, parity);
 
+  // Interleave two reflections on alternating indices, multiplying the
+  // odd block by i. Cover 4x4 through 32x32 with nonadjacent targets.
+  Qubits targets = {4, 6};
+  for (unsigned dim = 4; dim <= 32; dim *= 2) {
+    targets.push_back(targets.back() + 1);
+    const unsigned size = 2 * dim;
+    Matrix<FP> matrix(2 * size * size);
+    for (unsigned r = 0; r < size; ++r) {
+      for (unsigned c = r % 2; c < size; c += 2) {
+        matrix[2 * (r * size + c) + r % 2] = FP(r == c) - FP(2) / dim;
+      }
+    }
+    check(targets, matrix);
+  }
+
   // A 3x3 reflection and a singleton with different input/output indices.
   Matrix<FP> mixed(32);
   for (unsigned r = 0; r < 3; ++r) {

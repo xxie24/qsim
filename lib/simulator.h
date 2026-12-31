@@ -16,6 +16,7 @@
 #define SIMULATOR_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -65,8 +66,80 @@ class SimulatorBase {
     }
   }
 
-  // General path for mixed sizes and permutations. Each high-qubit index
-  // selects a vector of real values followed by a vector of imaginary values.
+  // Avoid a library call per lane on machines without hardware FMA.
+  template <typename FP>
+  static FP MultiplyAdd(FP a, FP b, FP c) {
+#if defined(FP_FAST_FMAF) && defined(FP_FAST_FMA)
+    return std::fma(a, b, c);
+#else
+    return a * b + c;
+#endif
+  }
+
+  // Each offset addresses a vector of real parts followed by imaginary parts.
+  // Fixed bounds let the compiler vectorize the lanes and unroll the columns.
+  template <unsigned Dim, unsigned Lanes, typename FP>
+  static void MultiplyBlock(
+      const uint64_t* offsets, const FP* matrix, FP* data) {
+    FP re[Dim][Lanes], im[Dim][Lanes];
+    for (unsigned j = 0; j < Dim; ++j) {
+      const auto* input = data + offsets[j];
+      std::copy_n(input, Lanes, re[j]);
+      std::copy_n(input + Lanes, Lanes, im[j]);
+    }
+
+    // Unrolling rows can stop Clang from vectorizing the lanes of a 2x2 block.
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+    for (unsigned r = 0; r < Dim; ++r) {
+      const auto* row = matrix + 2 * Dim * r;
+      FP x[Lanes], y[Lanes];
+      for (unsigned l = 0; l < Lanes; ++l) {
+        x[l] = row[0] * re[0][l];
+        y[l] = row[1] * re[0][l];
+        x[l] = MultiplyAdd(row[1], -im[0][l], x[l]);
+        y[l] = MultiplyAdd(row[0], im[0][l], y[l]);
+      }
+      for (unsigned j = 1; j < Dim; ++j) {
+        const FP a = row[2 * j], b = row[2 * j + 1];
+        for (unsigned l = 0; l < Lanes; ++l) {
+          x[l] = MultiplyAdd(a, re[j][l], x[l]);
+          y[l] = MultiplyAdd(b, re[j][l], y[l]);
+          x[l] = MultiplyAdd(b, -im[j][l], x[l]);
+          y[l] = MultiplyAdd(a, im[j][l], y[l]);
+        }
+      }
+      auto* output = data + offsets[r];
+      std::copy_n(x, Lanes, output);
+      std::copy_n(y, Lanes, output + Lanes);
+    }
+  }
+
+  template <
+      unsigned Dim, unsigned LaneBits, typename For, typename FP,
+      typename State>
+  static void ApplyEqualBlocks(
+      const For& loop, const std::vector<unsigned>& qs,
+      const std::vector<MatrixBlock<FP>>& blocks, State& state) {
+    uint64_t offsets[kMaxBlockSize], scalar_offsets[kMaxBlockSize];
+    BlockOffsets(qs, offsets);
+    unsigned index = 0;
+    for (const auto& block : blocks) {
+      for (unsigned i : block.inputs) scalar_offsets[index++] = 2 * offsets[i];
+    }
+    ForEachGroup(loop, state.num_qubits(), qs, LaneBits, [&](uint64_t base) {
+      const auto* rows = scalar_offsets;
+      for (const auto& block : blocks) {
+        MultiplyBlock<Dim, 1u << LaneBits>(
+            rows, block.matrix.data(), state.get() + 2 * base);
+        rows += Dim;
+      }
+    });
+  }
+
+  // Equal-size blocks with matching inputs and outputs can be multiplied
+  // independently. Other mappings must snapshot all inputs before writing.
   template <unsigned LaneBits, typename StateSpace, typename For, typename FP>
   static void ApplyBlocks(
       const For& loop, const std::vector<unsigned>& qs,
@@ -75,10 +148,42 @@ class SimulatorBase {
     if (blocks.empty() || qs.size() > kMaxBlockQubits) return;
     if constexpr (LaneBits > 0) {
       if (qs.empty() || qs.front() < LaneBits) {
-        return ApplyBlocks<0, StateSpace>(loop, qs, blocks, state);
+        return ApplyGeneralBlocks<0, StateSpace>(loop, qs, blocks, state);
       }
     }
+    const auto dim = blocks.front().inputs.size();
+    for (const auto& block : blocks) {
+      if (block.inputs != block.outputs || block.inputs.size() != dim) {
+        return ApplyGeneralBlocks<LaneBits, StateSpace>(
+            loop, qs, blocks, state);
+      }
+    }
+    switch (dim) {
+      case 1:
+        return ApplyEqualBlocks<1, LaneBits>(loop, qs, blocks, state);
+      case 2:
+        return ApplyEqualBlocks<2, LaneBits>(loop, qs, blocks, state);
+      case 4:
+        return ApplyEqualBlocks<4, LaneBits>(loop, qs, blocks, state);
+      case 8:
+        return ApplyEqualBlocks<8, LaneBits>(loop, qs, blocks, state);
+      case 16:
+        return ApplyEqualBlocks<16, LaneBits>(loop, qs, blocks, state);
+      case 32:
+        return ApplyEqualBlocks<32, LaneBits>(loop, qs, blocks, state);
+      default:
+        return ApplyGeneralBlocks<LaneBits, StateSpace>(
+            loop, qs, blocks, state);
+    }
+  }
 
+  // General path for mixed sizes and permutations. Each high-qubit index
+  // selects a vector of real values followed by a vector of imaginary values.
+  template <unsigned LaneBits, typename StateSpace, typename For, typename FP>
+  static void ApplyGeneralBlocks(
+      const For& loop, const std::vector<unsigned>& qs,
+      const std::vector<MatrixBlock<FP>>& blocks,
+      typename StateSpace::State& state) {
     constexpr unsigned lanes = 1u << LaneBits;
     struct Amplitudes {
       FP re[lanes], im[lanes];
