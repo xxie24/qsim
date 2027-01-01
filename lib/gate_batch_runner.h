@@ -43,36 +43,6 @@ namespace qsim {
 
 namespace gate_batch {
 
-inline const char* CircuitErrorMessage(CircuitError error) {
-  switch (error) {
-    case CircuitError::kOk:
-      return "ok";
-    case CircuitError::kUnsortedObservationTimes:
-      return "observation times must be sorted";
-    case CircuitError::kQubitOutOfRange:
-      return "a gate acts on a qubit outside the circuit";
-    case CircuitError::kQubitTimeOrder:
-      return "gates on a shared qubit must have strictly increasing times";
-    case CircuitError::kCrossesMeasurement:
-      return "a gate is scheduled before an earlier measurement";
-    case CircuitError::kCrossesObservation:
-      return "a gate out of time order crosses an observation boundary";
-    case CircuitError::kEmptyMeasurement:
-      return "a measurement has no qubits";
-    case CircuitError::kMeasurementTimeOrder:
-      return "a measurement is scheduled before an earlier gate";
-    case CircuitError::kTooManyTargets:
-      return "an ordinary gate has more target qubits than the backend "
-             "supports";
-    case CircuitError::kTooManyControlledTargets:
-      return "a controlled gate has more target qubits than the backend "
-             "supports";
-    case CircuitError::kUnsupportedOperation:
-      return "only gates, controlled gates, and measurements are supported";
-  }
-  return "invalid circuit";
-}
-
 template <typename T, typename = void>
 struct HasMaxFusedSize : std::false_type {};
 

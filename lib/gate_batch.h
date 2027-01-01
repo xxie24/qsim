@@ -146,6 +146,34 @@ enum class CircuitError {
   kUnsupportedOperation,
 };
 
+inline const char* CircuitErrorMessage(CircuitError error) {
+  switch (error) {
+    case CircuitError::kOk:
+      return "ok";
+    case CircuitError::kUnsortedObservationTimes:
+      return "observation times must be sorted";
+    case CircuitError::kQubitOutOfRange:
+      return "a gate acts on a qubit outside the circuit";
+    case CircuitError::kQubitTimeOrder:
+      return "gates on a shared qubit must have strictly increasing times";
+    case CircuitError::kCrossesMeasurement:
+      return "a gate is scheduled before an earlier measurement";
+    case CircuitError::kCrossesObservation:
+      return "a gate out of time order crosses an observation boundary";
+    case CircuitError::kEmptyMeasurement:
+      return "a measurement has no qubits";
+    case CircuitError::kMeasurementTimeOrder:
+      return "a measurement is scheduled before an earlier gate";
+    case CircuitError::kTooManyTargets:
+      return "an ordinary gate exceeds the backend limit on target qubits";
+    case CircuitError::kTooManyControlledTargets:
+      return "a controlled gate exceeds the backend limit on target qubits";
+    case CircuitError::kUnsupportedOperation:
+      return "only gates, controlled gates, and measurements are supported";
+  }
+  return "invalid circuit";
+}
+
 // Check the original circuit order before sorting or remapping any gates.
 class TimeOrder {
  public:
