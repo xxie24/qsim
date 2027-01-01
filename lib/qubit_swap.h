@@ -312,18 +312,15 @@ struct SwapPartition {
 
   static unsigned MaxHLPairs(
       unsigned num_qubits, Position element_bits, unsigned num_threads) {
-    // Each H/L pair doubles the number of row streams and
-    // quadruples the matrix footprint. Limit the transpose to
-    // 16 rows for elements up to 64 B and 8 rows for larger
-    // elements to reduce cache and TLB pressure. Additional
-    // pairs are handled by the outer matrix permutation.
+    // Each pair doubles the row streams and quadruples the footprint.
+    // Cap the transpose at 16 rows (8 for elements larger than 64 B)
+    // to limit cache and TLB pressure.
     const Index element_bytes =
         Pow2(element_bits) * kScalarsPerAmplitude * sizeof(FP);
     const unsigned max_pairs = element_bytes <= 64 ? 4 : 3;
     const Index min_matrices = kMinChunksPerThread * num_threads;
 
-    // Each H/L pair doubles the row and column counts of each matrix,
-    // leaving one quarter as many matrices to distribute across threads.
+    // Leave enough independent matrices to distribute across threads.
     Index matrices = Pow2(num_qubits - element_bits);
     unsigned pairs = 0;
     while (pairs < max_pairs && matrices / 4 >= min_matrices) {
@@ -339,17 +336,15 @@ struct SwapPartition {
     const unsigned max_pairs =
         MaxHLPairs(num_qubits, element_bits, num_threads);
 
-    // Reserve slots for crossing pairs, then fill unused slots with local
-    // pairs. Taking the lowest positions in each class in input order
-    // keeps column offsets in increasing order.
+    // Prioritize crossing pairs to reuse distant rows. A sorted prefix
+    // ending at max_pairs or the first pos_a >= kLocalBits could fill
+    // every slot with local pairs. Reserve crossing slots first, then
+    // take both kinds in input order to keep column offsets increasing.
     const unsigned crossing_count =
         std::count_if(swaps.begin(), swaps.end(), IsCrossing);
     unsigned crossing_slots = std::min(max_pairs, crossing_count);
     unsigned local_slots = max_pairs - crossing_slots;
 
-    // Alternative: take the first max_pairs swaps, stopping at the first
-    // pos_a >= kLocalBits. This sorted prefix favors nearby columns, but
-    // local pairs can crowd out crossing pairs and reduce distant row reuse.
     SwapPartition partition;
     for (auto pair : swaps) {
       if (IsCrossing(pair) && crossing_slots > 0) {
@@ -426,14 +421,11 @@ struct Matrix {
 template <typename FP>
 struct MatrixChunk;
 
-// Groups consecutive outer matrices into power-of-two chunks so first_o and
-// local index i have disjoint bits. Scattering and swapping keep offsets
-// disjoint (no carries), so each chunk reuses shared offsets via first + local.
+// Power-of-two chunks give the first matrix index and the within-chunk
+// index disjoint bits. Scattering and swapping preserve that property,
+// so adding a shared table of local offsets introduces no carries.
 //
-// Chunks are exposed as mirrored pairs (c, chunk_count - 1 - c) rather than
-// individually: skipping reverse matrix pairs (m1 < m0) leaves front chunks
-// busier than back chunks, so pairing opposite ends balances schedule(static)
-// across threads without dynamic scheduling contention.
+// Pair opposite chunks to balance the work skipped for reverse pairs.
 template <typename FP>
 struct MatrixChunks {
   FP* state;
@@ -442,9 +434,7 @@ struct MatrixChunks {
   std::int64_t chunk_count = 0;
   std::vector<MatrixLayout::OffsetPair> offsets;  // Offsets within one chunk.
 
-  // One OpenMP chunk visits this many consecutive O values. A thread can
-  // run several chunks. Keep at least kMinChunksPerThread per thread when
-  // possible. A power of two lets us reuse the same offsets in every chunk.
+  // Keep at least kMinChunksPerThread chunks per worker when possible.
   static Index MatricesPerChunk(Index matrix_count, unsigned num_threads) {
     assert(num_threads > 0);
     constexpr Index kMaxMatricesPerChunk = 256;

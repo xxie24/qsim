@@ -12,36 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Gate-batched cache-local simulation runner.
+// Bring each batch's targets into the tile and reuse the resulting layout
+// across batches. Observers see logical qubit order. A QubitMappedState
+// lets the caller keep the final layout and avoid restoring the state.
 //
-// Each tile holds 2^tile_qubits amplitudes. When the state spans multiple
-// tiles, the runner plans a batch, moves its targets into the tile, and
-// applies the batch independently to each tile.
-//
-// Physical positions in the amplitude index:
-//
-// 0           lane_qubits                         tile_qubits       num_qubits
-// | lane zone |            remap zone             | tile index bits |
-//
-// SIMD lanes stay fixed. Targets at or above tile_qubits swap into remap
-// slots occupied by qubits the batch does not target. Explicit controls can
-// stay in the tile index because their values are constant across a tile.
-//
-// The default planner packs compatible backward causal cones into candidate
-// tiles. It scores the gates each tile can run, rewarding multi-target gates
-// and charging for qubits that must move into the tile.
-//
-// Reading guide:
-//
-//   GateBatchRunner::Run
-//     SimulateCircuit
-//       PrepareSimulation          validate parameters, extract gates/boundaries
-//       ExecuteOperations          run through an observation or circuit end
-//         ExecuteWindow            plan, place, build and execute active gates
-//           SimulateSingleTile     bypass planning when the state fits one tile
-//         Measure                  sample and collapse the full state
-//       RestoreIdentityQubitOrder  for State and observer overloads
-//       FinishSimulation
+// See docs/gate_batch.md for the execution pipeline and a worked example.
 
 #ifndef GATE_BATCH_RUNNER_H_
 #define GATE_BATCH_RUNNER_H_
@@ -150,9 +125,6 @@ struct DefaultGateBatchAlgorithms {
   using QubitPlacement = gate_batch_internal::GreedyQubitPlacement;
 };
 
-// For multi-tile runs, GateBatchPlanner reads the zones, pending gates,
-// and current layout. PlanNextGateBatch() selects gates from the active
-// window in a legal order, with targets that fit the remap slots.
 template <typename IO, typename Fuser, typename GateBatchBackend,
           typename RGen = std::mt19937,
           typename GateBatchAlgorithms =

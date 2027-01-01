@@ -141,7 +141,6 @@ class CpuGateBatchBackend {
 
   unsigned TileQubits() const { return partition_.tile_qubits; }
 
-  // SIMD lanes are never remapped to preserve lane-group layout.
   unsigned LaneQubits() const { return kLaneQubits; }
 
   bool Prepare() {
@@ -197,7 +196,7 @@ class CpuGateBatchBackend {
     return result;
   }
 
-  // CPU operations finish before returning to the runner.
+  // CPU work completes before each backend call returns.
   void Synchronize() const {}
 
  private:

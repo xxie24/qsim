@@ -43,6 +43,40 @@ Example:
 ./qsim_base.x -c ../circuits/circuit_q24 -d 16 -t 8 -v 1
 ```
 
+## qsim_gate_batch usage
+
+`qsim_gate_batch` runs a batch of gates on one tile of the state vector before
+moving to the next tile. It prints up to eight amplitudes in logical qubit
+order. See [How gate batching works](gate_batch.md) for a worked example.
+
+Run this example from the `apps` directory after building with `make qsim`
+at the repository root.
+
+```sh
+./qsim_gate_batch.x -c ../circuits/circuit_q24 -t 4 -f 3 -l 19 -v 2
+```
+
+| Flag | Meaning |
+|---|---|
+| `-c circuit_file` | Required input circuit. |
+| `-d maxtime` | Execute through this circuit time. The default runs the full circuit. |
+| `-s seed` | Seed for measurement sampling. Defaults to 1. |
+| `-t num_threads` | Requested worker count. Defaults to 1. Parallel execution requires OpenMP. |
+| `-f max_fused_size` | Maximum number of targets in a fused gate, from 2 to 6. Defaults to 3. |
+| `-l tile_qubits` | Number of qubits per tile. Omit for automatic selection. |
+| `-v verbosity` | 0 prints amplitudes only. 1 adds simulation time and counters. 2 adds tile size and a timing breakdown. |
+| `-z` | Enable flush-to-zero and denormals-are-zeros where supported. |
+
+The example divides the 24-qubit state into 32 tiles of 4 MiB each in single
+precision. Increasing `-l` by one doubles the tile size and halves the tile
+count. Try nearby widths and compare the swap and gate times at `-v 2`.
+
+Automatic selection starts at 18 qubits or the circuit width, whichever is
+smaller. If that leaves fewer tiles than workers, the CPU backend shares
+one tile covering the full state. An explicit width is capped at the circuit
+width. For multiple tiles, leave room for the SIMD lane bits plus at least
+`max_fused_size` other positions.
+
 ## qsim_von_neumann usage
 
 ```

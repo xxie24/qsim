@@ -12,82 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Choosing a tile for the next gate batch
-//
-// Which logical qubits must be in the tile to reach a particular gate?
-// Include its targets and the targets of all its pending prerequisites.
-// This set is the gate's backward causal cone, represented as a qubit mask.
-// A control can carry a dependency even when it stays outside the tile.
-//
-// 1. Compute backward cones in a forward pass
-//
-// Suppose q0 occupies a fixed SIMD lane and q1..q4 occupy four remap slots.
-// Omit q0 from the sets below. A through F are two-target iSWAP gates.
-// G is a Hadamard. Read the gates in pending order from A to G.
-//
-//   Gate   Targets    Earlier gates on those wires    Cone
-//     A     1,2                  -                    {1,2}
-//     B     3,4                  -                    {3,4}
-//     C     2,5                  A                    {1,2,5}
-//     D     1,5                  A,C                  {1,2,5}
-//     E     4,6                  B                    {3,4,6}
-//     F     2,3                  C,B                  {1,2,3,4,5}
-//     G     7                    -                    {7}
-//
-//   A --q2--> C --q2--+             G
-//   |         |       |
-//   q1        q5      +--> F
-//   |         |       |
-//   +-------> D       |
-//                     |
-//   B -----------q3---+
-//   |
-//   +--q4---> E
-//
-// C inherits q1 from A through q2. F joins the histories on q2 and q3,
-// so reaching F requires five slots even though F has only two targets.
-// Propagate every gate's history, including cones too large for this batch.
-//
-// Two diagonal gates on the same wire may pass each other. Keep their
-// requirements separate from the last non-diagonal gate's history.
-//
-//   Pending gates      CZ(1,2)     CZ(1,3)     H(1)
-//   Required targets    {1,2}       {1,3}     {1,2,3}
-//
-// The second CZ can run without the first. The Hadamard must wait for both.
-//
-// 2. Choose and pack a tile
-//
-// Remove duplicate cones and those contained in a larger feasible cone.
-// Each remaining cone is maximal and can serve as a starting tile.
-//
-//   Seed        Runnable gates     Free slots
-//   {1,2,5}         A C D              1
-//   {3,4,6}         B E                1
-//   {7}             G                  3
-//
-// Score the work each tile can run, rewarding multi-target gates and
-// charging for qubits that must move into the tile. Starting with the
-// highest-ranked seed, try adding other cones in rank order.
-//
-//   {1,2,5} + {3,4,6}  ->  six slots, skip
-//   {1,2,5} + {7}      ->  four slots, run A C D G
-//
-// Try every seed and keep the best score seen. In this example B can
-// wait because it shares no wires with A, C, D or G. After the runner
-// retires those gates, the next batch fits B, E and F on {2,3,4,6}.
-//
-// 3. Reading guide
-//
-//   PlanNextGateBatch
-//     CollectFeasibleCones propagate histories and collect tiles that fit
-//     KeepMaximalCones     remove duplicates and subsets
-//     RankCones            score the gates each candidate can run
-//     BuildPackedPlan      compare packed tiles with the best seed
-//       PackTile           merge compatible cones in rank order
-//       BuildPlan          emit pending gate indices in execution order
-//
-// Only the winning tile needs an ordered scan to build the plan.
+// A gate's backward causal cone contains its targets and the targets of
+// its pending prerequisites. A control can carry a dependency even when
+// it stays outside the tile. See docs/gate_batch.md for a worked example.
 
 #ifndef GATE_BATCH_PLANNER_H_
 #define GATE_BATCH_PLANNER_H_
@@ -198,9 +125,8 @@ class BlockedQubits {
   QubitMask diagonal_ = 0;
 };
 
-// Plans one tile batch by computing each pending gate's backward causal cone,
-// keeping maximal cones that fit the remap slots, packing remaining free slots
-// with compatible cones, and selecting the highest-scoring tile.
+// Try each maximal feasible cone as a seed. Only the winning tile needs
+// an ordered scan to produce the list of gates to execute.
 template <typename FP>
 class GateBatchPlanner {
  public:
@@ -285,6 +211,8 @@ class GateBatchPlanner {
     return maximal;
   }
 
+  // These relative weights favor multi-target gates. Moving any qubit
+  // costs a remap pass, but more swaps can share that pass.
   static constexpr double kGateWeight = 0.25;
   static constexpr double kMultiTargetBonus = 4.0;
   static constexpr double kRemapCost = 0.5;
@@ -302,7 +230,6 @@ class GateBatchPlanner {
     const double work =
         (num_basic + num_multi) * kGateWeight + num_multi * kMultiTargetBonus;
 
-    // One remap pass can exchange several pairs of qubits.
     const unsigned swaps = PopCount(tile & ~resident);
     const double cost = swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
     return work - cost;

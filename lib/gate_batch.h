@@ -114,14 +114,18 @@ class ScopedTimer {
   const double start_;
 };
 
-// The zone boundaries of the physical bit-position layout, fixed for the whole
-// run:
+// The layout maps logical qubits to physical bit positions. Only the
+// occupants of the remap slots and tile index bits can change.
 //
-// 0           lane_qubits                         tile_qubits       num_qubits
-// | lane zone |            remap zone             | tile index bits |
+// 0              lane_qubits       tile_qubits       num_qubits
+// | SIMD lanes   | remap slots     | tile index bits |
+// |--------- offset in tile -------|
+//
+// Local controls use offsets within a tile. External controls use the
+// tile index, where physical position tile_qubits becomes bit zero.
 struct QubitZones {
-  unsigned lane_qubits = 0;  // end of the lane zone (start of the remap zone)
-  unsigned tile_qubits = 0;  // end of the remap zone
+  unsigned lane_qubits = 0;
+  unsigned tile_qubits = 0;
   unsigned num_qubits = 0;
 
   bool IsSingleTile() const { return tile_qubits == num_qubits; }
@@ -428,7 +432,8 @@ class PendingGateList {
   std::size_t gate_end_ = 0;
 };
 
-// Bit i of values is the required value at bit position qubits[i].
+// Bit i of values gives the required value of qubits[i], even when the
+// positions in qubits are nonconsecutive.
 struct Controls {
   Qubits qubits;
   uint64_t values = 0;

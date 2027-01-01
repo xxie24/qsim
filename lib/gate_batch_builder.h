@@ -32,8 +32,8 @@
 namespace qsim {
 namespace gate_batch_internal {
 
-// Map logical gates to the current layout, fuse them, and separate tile
-// controls from local controls. The resulting gates own their matrices.
+// Map gates to physical positions, fuse them, and separate local controls
+// from external controls. The resulting gates own their matrices.
 template <typename FP, typename Fuser>
 class GateBatchBuilder {
  public:
