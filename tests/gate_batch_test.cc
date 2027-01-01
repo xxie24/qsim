@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <complex>
 #include <cstddef>
+#include <random>
 #include <variant>
 #include <vector>
 
@@ -21,13 +23,17 @@
 #include "../lib/circuit.h"
 #include "../lib/fuser_mqubit.h"
 #include "../lib/gate.h"
+#include "../lib/gate_appl.h"
 #include "../lib/gate_batch.h"
 #include "../lib/gate_batch_backend_cpu.h"
 #include "../lib/gate_batch_builder.h"
+#include "../lib/gate_batch_runner.h"
 #include "../lib/gates_qsim.h"
 #include "../lib/io.h"
 #include "../lib/qubit_layout.h"
 #include "../lib/qubit_swap.h"
+#include "../lib/seqfor.h"
+#include "../lib/simulator_basic.h"
 
 namespace qsim {
 namespace gate_batch {
@@ -87,6 +93,86 @@ TEST(QubitSwapTest, PreservesDoublePrecision) { CheckQubitSwaps<double>(); }
 using Gates = PendingGateList<float>;
 using TestCircuit =
     Circuit<std::variant<Gate<float>, ControlledGate<float>, Measurement>>;
+
+using Simulator = SimulatorBasic<SequentialFor>;
+using Runner = GateBatchRunner<
+    IO, MultiQubitGateFuser<IO>, CpuGateBatchBackend<IO, Simulator>>;
+
+void CheckBatchSimulation(const TestCircuit& circuit) {
+  Simulator simulator(1);
+  Runner::StateSpace space(1);
+  auto expected = space.Create(circuit.num_qubits);
+  space.SetStateUniform(expected);
+  for (const auto& op : circuit.ops) ApplyGate(simulator, op, expected);
+
+  Runner::Parameter param;
+  param.num_threads = 2;
+  for (unsigned width : {3u, circuit.num_qubits}) {
+    SCOPED_TRACE(width);
+    param.tile_qubits = width;
+    auto actual = space.Create(circuit.num_qubits);
+    space.SetStateUniform(actual);
+    ASSERT_TRUE(Runner::Run(param, circuit, actual));
+    for (unsigned i = 0; i < (1u << circuit.num_qubits); ++i) {
+      const auto diff = space.GetAmpl(actual, i) - space.GetAmpl(expected, i);
+      EXPECT_LT(std::abs(diff), 1e-6) << i;
+    }
+  }
+}
+
+TEST(GateBatchRunnerTest, MatchesDirectApplication) {
+  // With three tile bits, q1 is local and q4 selects the tile.
+  CheckBatchSimulation(
+      {5, {GateZ<float>::Create(0, 0).ControlledBy({1, 4}, {0, 1})}});
+
+  TestCircuit circuit{
+      5,
+      {GateCZ<float>::Create(0, 0, 4), GateCZ<float>::Create(1, 0, 1),
+       GateHd<float>::Create(2, 0)}};
+  std::mt19937 rng(42);
+  for (unsigned t = 3; t < 15; t += 2) {
+    const unsigned q = rng() % 5;
+    circuit.ops.push_back(GateT<float>::Create(t, q));
+    circuit.ops.push_back(GateCNot<float>::Create(t + 1, q, (q + 1) % 5));
+  }
+  CheckBatchSimulation(circuit);
+}
+
+TEST(GateBatchRunnerTest, MeasuresAndResumesMappedState) {
+  Runner::Parameter param;
+  param.tile_qubits = 3;
+  Runner::StateSpace space(1);
+  Runner::QubitMappedState state(space.Create(5));
+  space.SetStateZero(state.state);
+  const TestCircuit first{
+      5, {GateX<float>::Create(0, 4), CreateMeasurement(1, {0, 4})}};
+  std::vector<Runner::MeasurementResult> results;
+  ASSERT_TRUE(Runner::Run(param, first, state, results));
+  ASSERT_EQ(results.size(), 1);
+  EXPECT_EQ(results[0].mask, 0b10001);
+  EXPECT_EQ(results[0].bits, 0b10000);
+  EXPECT_EQ(results[0].bitstring, (Qubits{0, 1}));
+  EXPECT_FALSE(state.layout.IsIdentityAt(4));
+  EXPECT_EQ(state.GetAmpl(space, 16), std::complex<float>(1, 0));
+
+  const TestCircuit second{5, {GateCNot<float>::Create(0, 4, 0)}};
+  ASSERT_TRUE(Runner::Run(param, second, state));
+  EXPECT_EQ(state.GetAmpl(space, 17), std::complex<float>(1, 0));
+}
+
+TEST(GateBatchRunnerTest, ObserverSeesLogicalOrder) {
+  Runner::Parameter param;
+  param.tile_qubits = 3;
+  const TestCircuit circuit{
+      5, {GateX<float>::Create(0, 4), GateX<float>::Create(1, 0)}};
+  std::vector<unsigned> observed;
+  auto observe = [&](unsigned k, const auto& space, const auto& state) {
+    observed.push_back(k);
+    EXPECT_EQ(space.GetAmpl(state, 16 + k), std::complex<float>(1, 0));
+  };
+  ASSERT_TRUE(Runner::Run(param, {0, 1}, circuit, observe));
+  EXPECT_EQ(observed, (std::vector<unsigned>{0, 1}));
+}
 
 TEST(GateBatchBuilderTest, LocalControlsDoNotAffectTileSelection) {
   const auto x = GateX<float>::Create(0, 1);
