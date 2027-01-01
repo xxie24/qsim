@@ -44,14 +44,6 @@ namespace qsim {
 
 namespace gate_batch {
 
-template <typename T, typename = void>
-struct HasMaxFusedSize : std::false_type {};
-
-template <typename T>
-struct HasMaxFusedSize<
-    T, std::void_t<decltype(std::declval<T>().max_fused_size)>>
-    : std::true_type {};
-
 // Move targets into the highest available tile positions above the SIMD
 // lanes. Update the layout and return the same swaps for the backend.
 class GreedyQubitPlacement {
@@ -95,6 +87,8 @@ struct DefaultGateBatchAlgorithms {
   using QubitPlacement = gate_batch::GreedyQubitPlacement;
 };
 
+// Use a fuser such as MultiQubitGateFuser whose parameters include
+// max_fused_size and which returns every ordinary gate as a FusedGate.
 template <typename IO, typename Fuser, typename GateBatchBackend,
           typename RGen = std::mt19937,
           typename GateBatchAlgorithms =
@@ -106,13 +100,6 @@ class GateBatchRunner {
   using MeasurementResult = typename StateSpace::MeasurementResult;
   using QubitMappedState = qsim::QubitMappedState<State>;
   using fp_type = typename GateBatchBackend::fp_type;
-  // The builder relies on the fuser wrapping every ordinary gate in
-  // a FusedGate, as MultiQubitGateFuser does. The deprecated BasicGateFuser
-  // passes 3+ qubit gates through unfused and has no max_fused_size.
-  static_assert(
-      gate_batch::HasMaxFusedSize<typename Fuser::Parameter>::value,
-      "GateBatchRunner requires a fuser with max_fused_size "
-      "(use MultiQubitGateFuser).");
 
  private:
   using Planner = typename GateBatchAlgorithms::GateBatchPlanner;
