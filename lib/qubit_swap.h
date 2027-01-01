@@ -162,7 +162,7 @@
 
 namespace qsim {
 
-namespace qubit_swap_internal {
+namespace qubit_swap {
 
 using Index = std::uint64_t;
 using ScalarOffset = std::uint64_t;  // Added directly to FP* state.
@@ -539,14 +539,14 @@ inline void TransposeChunk(const MatrixChunk<FP>& chunk) {
   }
 }
 
-}  // namespace qubit_swap_internal
+}  // namespace qubit_swap
 
 // Swap disjoint pairs of bit positions outside SIMD in place.
 template <typename FP>
 inline void ApplyBitPairSwaps(
     FP* state, unsigned num_qubits, [[maybe_unused]] unsigned simd_bits,
     const std::vector<PositionSwap>& swaps, unsigned num_threads) {
-  using namespace qubit_swap_internal;
+  using namespace qubit_swap;
   static_assert(std::is_same_v<FP, float> || std::is_same_v<FP, double>,
                 "Qubit swaps require float or double state data.");
   if (swaps.empty()) return;
