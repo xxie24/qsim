@@ -24,6 +24,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <type_traits>
@@ -168,11 +169,9 @@ class GateBatchRunner {
   static bool Run(
       const Parameter& param, const Circuit& circuit,
       ObserverFunc observe) {
-    if (circuit.ops.empty()) {
-      return Run(param, std::vector<unsigned>{}, circuit, std::move(observe));
-    }
-    return Run(
-        param, {OpTime(circuit.ops.back())}, circuit, std::move(observe));
+    // Disjoint gates can appear after a gate with a later timestamp.
+    return Run(param, {std::numeric_limits<unsigned>::max()}, circuit,
+               std::move(observe));
   }
 
   // At each requested time, finish all gates and measurements through that

@@ -160,6 +160,21 @@ TEST(GateBatchRunnerTest, MeasuresAndResumesMappedState) {
   EXPECT_EQ(state.GetAmpl(space, 17), std::complex<float>(1, 0));
 }
 
+TEST(GateBatchRunnerTest, FinalObserverIncludesOutOfOrderDisjointGates) {
+  const TestCircuit circuit{
+      5, {GateX<float>::Create(5, 4), GateX<float>::Create(2, 0)}};
+  unsigned calls = 0;
+  auto observe = [&](unsigned k, const auto& space, const auto& state) {
+    ++calls;
+    EXPECT_EQ(k, 0u);
+    EXPECT_EQ(space.GetAmpl(state, 17), std::complex<float>(1, 0));
+  };
+  ASSERT_TRUE(Runner::Run({}, circuit, observe));
+  EXPECT_EQ(calls, 1u);
+  ASSERT_TRUE(Runner::Run({}, TestCircuit{5, {}}, observe));
+  EXPECT_EQ(calls, 1u);
+}
+
 TEST(GateBatchRunnerTest, ObserverSeesLogicalOrder) {
   Runner::Parameter param;
   param.tile_qubits = 3;
