@@ -25,7 +25,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <optional>
 #include <random>
 #include <type_traits>
@@ -157,9 +156,11 @@ class GateBatchRunner {
   static bool Run(
       const Parameter& param, const Circuit& circuit,
       ObserverFunc observe) {
-    // Disjoint gates can appear after a gate with a later timestamp.
-    return Run(param, {std::numeric_limits<unsigned>::max()}, circuit,
-               std::move(observe));
+    const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
+    auto state = CreateZeroState(state_space, circuit.num_qubits);
+    if (!state || !Run(param, circuit, *state)) return false;
+    if (!circuit.ops.empty()) observe(0u, state_space, *state);
+    return true;
   }
 
   // At each requested time, finish all gates and measurements through that
@@ -171,16 +172,12 @@ class GateBatchRunner {
       const Parameter& param, const std::vector<unsigned>& observation_times,
       const Circuit& circuit, ObserverFunc observe) {
     const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
-    State state = state_space.Create(circuit.num_qubits);
-    if (state_space.IsNull(state)) {
-      IO::errorf("not enough memory: is the number of qubits too large?\n");
-      return false;
-    }
-    state_space.SetStateZero(state);
+    auto state = CreateZeroState(state_space, circuit.num_qubits);
+    if (!state) return false;
     QubitLayout layout(circuit.num_qubits);
-    GateBatchRunner runner(param, circuit.num_qubits, state, layout);
+    GateBatchRunner runner(param, circuit.num_qubits, *state, layout);
     const StateObserver observer{
-        observation_times, [&](unsigned k) { observe(k, state_space, state); }};
+        observation_times, [&](unsigned k) { observe(k, state_space, *state); }};
     std::vector<MeasurementResult> ignored;
     return runner.SimulateCircuit(
         circuit, QubitOrderOnExit::kKeepPermuted, ignored, observer);
@@ -189,6 +186,17 @@ class GateBatchRunner {
  private:
   using Builder = gate_batch::Builder<fp_type, Fuser>;
   using PendingGateList = gate_batch::PendingGateList<fp_type>;
+
+  static std::optional<State> CreateZeroState(
+      const StateSpace& state_space, unsigned num_qubits) {
+    State state = state_space.Create(num_qubits);
+    if (state_space.IsNull(state)) {
+      IO::errorf("not enough memory: is the number of qubits too large?\n");
+      return std::nullopt;
+    }
+    state_space.SetStateZero(state);
+    return state;
+  }
 
   struct StateObserver {
     const std::vector<unsigned>& times;

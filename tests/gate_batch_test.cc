@@ -14,6 +14,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <random>
 #include <variant>
 #include <vector>
@@ -198,8 +199,9 @@ TEST(GateBatchRunnerTest, MeasuresAndResumesMappedState) {
 }
 
 TEST(GateBatchRunnerTest, FinalObserverIncludesOutOfOrderDisjointGates) {
+  constexpr unsigned last = std::numeric_limits<unsigned>::max();
   const TestCircuit circuit{
-      5, {GateX<float>::Create(5, 4), GateX<float>::Create(2, 0)}};
+      5, {GateX<float>::Create(last, 4), GateX<float>::Create(2, 0)}};
   unsigned calls = 0;
   auto observe = [&](unsigned k, const auto& space, const auto& state) {
     ++calls;
