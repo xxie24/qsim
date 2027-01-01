@@ -53,7 +53,7 @@ class Builder {
     for (const auto& [index, time] : ScheduleGates(plan)) {
       mapped.push_back(MapGate(pending_gates_[index], layout, time));
     }
-    return FuseAndConvert(std::move(mapped));
+    return FuseAndConvert(mapped);
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
@@ -65,7 +65,7 @@ class Builder {
     for (const auto& pending : pending_gates_) {
       mapped.push_back(MapGate(pending, layout, pending.gate->time));
     }
-    return FuseAndConvert(std::move(mapped));
+    return FuseAndConvert(mapped);
   }
 
  private:
@@ -157,7 +157,7 @@ class Builder {
   }
 
   std::optional<ExecutableBatch> FuseAndConvert(
-      std::vector<MappedGate> mapped) const {
+      const std::vector<MappedGate>& mapped) const {
     // The fuser tracks dependencies on targets and controls, including controls
     // above the tile. Only targets of ordinary gates enter fused matrices, so
     // those matrices still act entirely within the tile.
@@ -175,21 +175,19 @@ class Builder {
         batch.push_back({std::move(fused->qubits), std::move(fused->matrix),
                          {}, {}});
       } else {
-        // The fuser returns each controlled gate once, by const pointer to
-        // its input. Move from the corresponding entry in our owned vector.
-        const auto* source = std::get<const MappedGate*>(operation);
-        auto& input = mapped[source - mapped.data()];
-        batch.push_back(MakeExecutableGate(std::get<ControlledGate<FP>>(input)));
+        // Unfused gates borrow their input. The batch owns its copy.
+        const auto& input = *std::get<const MappedGate*>(operation);
+        batch.push_back(
+            MakeExecutableGate(std::get<ControlledGate<FP>>(input)));
       }
     }
     return batch;
   }
 
-  ExecutableGate<FP> MakeExecutableGate(ControlledGate<FP>& gate) const {
-    Controls local{std::move(gate.controlled_by), gate.cmask};
+  ExecutableGate<FP> MakeExecutableGate(const ControlledGate<FP>& gate) const {
+    Controls local{gate.controlled_by, gate.cmask};
     auto external = local.ExtractExternal(zones_.tile_qubits);
-    return {std::move(gate.qubits), std::move(gate.matrix),
-            std::move(local), std::move(external)};
+    return {gate.qubits, gate.matrix, std::move(local), std::move(external)};
   }
 
   const typename Fuser::Parameter& param_;
