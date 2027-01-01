@@ -43,7 +43,6 @@ struct Options {
   unsigned num_threads = 1;
   unsigned max_fused_size = 3;
   std::optional<unsigned> tile_qubits;
-  unsigned max_packing_seeds = 64;
   unsigned verbosity = 0;
   bool denormals_are_zeros = false;
 };
@@ -53,10 +52,10 @@ Options GetOptions(int argc, char* argv[]) {
       "usage:\n  ./qsim_gate_batch -c circuit "
       "-d maxtime -s seed -t threads "
       "-f max_fused_size -l tile_qubits "
-      "-g max_packing_seeds -v verbosity -z\n";
+      "-v verbosity -z\n";
   Options opt;
   int k;
-  while ((k = getopt(argc, argv, "c:d:s:t:f:l:g:v:z")) != -1) {
+  while ((k = getopt(argc, argv, "c:d:s:t:f:l:v:z")) != -1) {
     switch (k) {
       case 'c':
         opt.circuit_file = optarg;
@@ -75,9 +74,6 @@ Options GetOptions(int argc, char* argv[]) {
         break;
       case 'l':
         opt.tile_qubits = std::atoi(optarg);
-        break;
-      case 'g':
-        opt.max_packing_seeds = std::atoi(optarg);
         break;
       case 'v':
         opt.verbosity = std::atoi(optarg);
@@ -137,7 +133,6 @@ int main(int argc, char* argv[]) {
   param.max_fused_size = opt.max_fused_size;
   param.seed = opt.seed;
   param.tile_qubits = opt.tile_qubits;
-  param.max_packing_seeds = opt.max_packing_seeds;
   param.num_threads = opt.num_threads;
   param.verbosity = opt.verbosity;
 

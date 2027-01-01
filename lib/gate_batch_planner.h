@@ -73,7 +73,7 @@
 //   {1,2,5} + {3,4,6}  ->  six slots, skip
 //   {1,2,5} + {7}      ->  four slots, run A C D G
 //
-// Try several seeds and keep the best score seen. In this example B can
+// Try every seed and keep the best score seen. In this example B can
 // wait because it shares no wires with A, C, D or G. After the runner
 // retires those gates, the next batch fits B, E and F on {2,3,4,6}.
 //
@@ -208,12 +208,10 @@ class GateBatchPlanner {
 
   GateBatchPlanner(
       const QubitZones& zones, const PendingGateList& pending_gates,
-      const QubitLayout& layout, unsigned max_packing_seeds,
-      GateBatchStats* stats = nullptr)
+      const QubitLayout& layout, GateBatchStats* stats = nullptr)
       : constraints_(zones, layout),
         pending_gates_(pending_gates),
         layout_(layout),
-        max_packing_seeds_(max_packing_seeds),
         stats_(stats) {}
 
   GateBatchPlan PlanNextGateBatch() const {
@@ -338,18 +336,13 @@ class GateBatchPlanner {
       QubitMask resident) const {
     if (ranked.empty()) return {};
 
-    // Always try the top seed, even when the limit is zero.
-    const auto seed_count =
-        std::clamp<std::size_t>(max_packing_seeds_, 1, ranked.size());
-
     // Packing can add more swap cost than useful work.
     ScoredTile best = ranked.front();
-    for (std::size_t i = 0; i < seed_count; ++i) {
-      const QubitMask seed = ranked[i].mask;
-      const QubitMask packed = PackTile(seed, ranked);
+    for (const auto& seed : ranked) {
+      const QubitMask packed = PackTile(seed.mask, ranked);
 
       // The best unpacked seed already beats or ties every unchanged seed.
-      if (packed == seed) continue;
+      if (packed == seed.mask) continue;
 
       const ScoredTile candidate{ScoreTile(cones, packed, resident), packed};
       if (candidate > best) best = candidate;
@@ -375,7 +368,6 @@ class GateBatchPlanner {
   const TileConstraints constraints_;
   const PendingGateList& pending_gates_;
   const QubitLayout& layout_;
-  const unsigned max_packing_seeds_;
   GateBatchStats* stats_;
 };
 
