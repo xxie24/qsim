@@ -344,6 +344,8 @@ cc_test(
         "//lib:gate_appl",
         "//lib:gates_qsim",
         "//lib:io",
+        "//lib:qubit_layout",
+        "//lib:qubit_swap",
         "//lib:run_qsim_gate_batch",
         "//lib:seqfor",
         "//lib:simulator_basic",
