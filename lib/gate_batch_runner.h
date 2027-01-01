@@ -41,7 +41,7 @@
 
 namespace qsim {
 
-namespace gate_batch_internal {
+namespace gate_batch {
 
 inline const char* CircuitErrorMessage(CircuitError error) {
   switch (error) {
@@ -111,18 +111,17 @@ class GreedyQubitPlacement {
   QubitZones zones_;
 };
 
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 
 // Derive from these defaults to override either algorithm independently, or
 // pass a custom planner template directly. A placement strategy takes the
 // zones at construction. Place(targets, layout) updates the layout and
 // returns the physical swaps to apply to the state.
 template <typename FP,
-          template <typename...> class Planner =
-              gate_batch_internal::GateBatchPlanner>
+          template <typename...> class Planner = gate_batch::Planner>
 struct DefaultGateBatchAlgorithms {
   using GateBatchPlanner = Planner<FP>;
-  using QubitPlacement = gate_batch_internal::GreedyQubitPlacement;
+  using QubitPlacement = gate_batch::GreedyQubitPlacement;
 };
 
 template <typename IO, typename Fuser, typename GateBatchBackend,
@@ -136,16 +135,16 @@ class GateBatchRunner {
   using MeasurementResult = typename StateSpace::MeasurementResult;
   using QubitMappedState = qsim::QubitMappedState<State>;
   using fp_type = typename GateBatchBackend::fp_type;
-  // GateBatchBuilder relies on the fuser wrapping every ordinary gate in
+  // The builder relies on the fuser wrapping every ordinary gate in
   // a FusedGate, as MultiQubitGateFuser does. The deprecated BasicGateFuser
   // passes 3+ qubit gates through unfused and has no max_fused_size.
   static_assert(
-      gate_batch_internal::HasMaxFusedSize<typename Fuser::Parameter>::value,
+      gate_batch::HasMaxFusedSize<typename Fuser::Parameter>::value,
       "GateBatchRunner requires a fuser with max_fused_size "
       "(use MultiQubitGateFuser).");
 
  private:
-  using GateBatchPlanner = typename GateBatchAlgorithms::GateBatchPlanner;
+  using Planner = typename GateBatchAlgorithms::GateBatchPlanner;
   using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
 
   template <typename ObserverFunc>
@@ -231,10 +230,8 @@ class GateBatchRunner {
   }
 
  private:
-  using GateBatchBuilder = gate_batch_internal::GateBatchBuilder<fp_type, Fuser>;
-  using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
-  using QubitZones = gate_batch_internal::QubitZones;
-  using CircuitError = gate_batch_internal::CircuitError;
+  using Builder = gate_batch::Builder<fp_type, Fuser>;
+  using PendingGateList = gate_batch::PendingGateList<fp_type>;
 
   template <typename Callback>
   struct StateObserver {
@@ -317,9 +314,9 @@ class GateBatchRunner {
     auto result = PendingGateList::FromCircuit(
         circuit, GateBatchBackend::kMaxGateQubits,
         GateBatchBackend::kMaxControlledGateQubits, observation_times, &stats_);
-    if (const auto* error = std::get_if<CircuitError>(&result)) {
+    if (const auto* error = std::get_if<gate_batch::CircuitError>(&result)) {
       IO::errorf("qsim_gate_batch: %s.\n",
-                 gate_batch_internal::CircuitErrorMessage(*error));
+                 gate_batch::CircuitErrorMessage(*error));
       return std::nullopt;
     }
 
@@ -354,8 +351,8 @@ class GateBatchRunner {
     return true;
   }
 
-  bool SimulateSingleTile(const GateBatchBuilder& builder,
-                          PendingGateList& pending_gates) {
+  bool SimulateSingleTile(
+      const Builder& builder, PendingGateList& pending_gates) {
     const auto gates = builder.BuildSingleTile(layout_);
     if (!gates) return ReportBuildFailure();
     backend_.ExecuteBatch(*gates);
@@ -371,10 +368,10 @@ class GateBatchRunner {
   bool ExecuteWindow(PendingGateList& pending_gates) {
     if (!pending_gates.HasPendingGates()) return true;
 
-    const GateBatchBuilder builder(param_, zones_, pending_gates, &stats_);
+    const Builder builder(param_, zones_, pending_gates, &stats_);
     if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
-    const GateBatchPlanner planner(zones_, pending_gates, layout_, &stats_);
+    const Planner planner(zones_, pending_gates, layout_, &stats_);
     const QubitPlacement placement(zones_);
 
     while (pending_gates.HasPendingGates()) {
@@ -465,9 +462,9 @@ class GateBatchRunner {
   }
 
   const Parameter& param_;
-  gate_batch_internal::GateBatchStats stats_;
+  gate_batch::Stats stats_;
   GateBatchBackend backend_;
-  const QubitZones zones_;
+  const gate_batch::QubitZones zones_;
   QubitLayout& layout_;
   RGen rgen_;
 };

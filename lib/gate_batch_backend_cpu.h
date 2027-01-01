@@ -35,7 +35,7 @@
 
 namespace qsim {
 
-namespace gate_batch_internal {
+namespace gate_batch {
 
 // Leave thread placement to the OpenMP runtime and the caller.
 inline unsigned ActiveThreadCount(unsigned num_threads) {
@@ -98,7 +98,7 @@ struct ReplaceFor<SimulatorT<For, Rest...>, NewFor> {
   using type = SimulatorT<NewFor, Rest...>;
 };
 
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 
 template <typename IO, typename Simulator>
 class CpuGateBatchBackend {
@@ -106,10 +106,10 @@ class CpuGateBatchBackend {
   using StateSpace = typename Simulator::StateSpace;
   using State = typename StateSpace::State;
   using fp_type = typename StateSpace::fp_type;
-  using TileSimulator = typename gate_batch_internal::ReplaceFor<
-      Simulator, gate_batch_internal::TileFor>::type;
+  using TileSimulator = typename gate_batch::ReplaceFor<
+      Simulator, gate_batch::TileFor>::type;
   using TileStateSpace = typename TileSimulator::StateSpace;
-  using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
+  using ExecutableGate = gate_batch::ExecutableGate<fp_type>;
 
   struct Parameter {
     unsigned num_threads = 1;
@@ -122,17 +122,16 @@ class CpuGateBatchBackend {
 
   template <typename RunnerParameter>
   static StateSpace CreateStateSpace(const RunnerParameter& param) {
-    return StateSpace(gate_batch_internal::ActiveThreadCount(param.num_threads));
+    return StateSpace(gate_batch::ActiveThreadCount(param.num_threads));
   }
 
   template <typename RunnerParameter>
   CpuGateBatchBackend(
       const RunnerParameter& param, unsigned num_qubits, State& state,
-      gate_batch_internal::GateBatchStats* stats = nullptr)
+      gate_batch::Stats* stats = nullptr)
       : stats_(stats),
         verbosity_(param.verbosity),
-        active_threads_(
-            gate_batch_internal::ActiveThreadCount(param.num_threads)),
+        active_threads_(gate_batch::ActiveThreadCount(param.num_threads)),
         min_tile_qubits_(
             std::min(kLaneQubits + param.max_fused_size, num_qubits)),
         partition_(ChoosePartition(num_qubits, param.tile_qubits,
@@ -200,8 +199,8 @@ class CpuGateBatchBackend {
   void Synchronize() const {}
 
  private:
-  using TilePartition = gate_batch_internal::TilePartition<StateSpace>;
-  using ScopedTimer = gate_batch_internal::ScopedTimer;
+  using TilePartition = gate_batch::TilePartition<StateSpace>;
+  using ScopedTimer = gate_batch::ScopedTimer;
 
   static TilePartition ChoosePartition(
       unsigned num_qubits, std::optional<unsigned> requested,
@@ -279,7 +278,7 @@ class CpuGateBatchBackend {
         static_cast<long long>(partition_.num_tiles), active_threads_);
   }
 
-  gate_batch_internal::GateBatchStats* stats_;
+  gate_batch::Stats* stats_;
   const unsigned verbosity_;
   const unsigned active_threads_;
   const unsigned min_tile_qubits_;

@@ -33,7 +33,7 @@
 
 namespace qsim {
 
-namespace gate_batch_internal {
+namespace gate_batch {
 
 // The planner uses logical qubit indices. The builder maps them to physical
 // positions before encoding controls for the backend.
@@ -81,7 +81,7 @@ inline void ForEachQubit(QubitMask mask, Callback&& visit) {
 }
 
 // Counters and timings reported by LogSimulationSummary.
-struct GateBatchStats {
+struct Stats {
   unsigned num_gate_batches = 0;
   unsigned num_restore_passes = 0;
   unsigned num_raw_gates = 0;
@@ -247,7 +247,7 @@ struct PendingGate {
 };
 
 // Indices refer to the current pending window and expire at MarkCompleted().
-struct GateBatchPlan {
+struct Plan {
   std::vector<std::size_t> gate_indices;
   QubitMask target_mask = 0;  // Union of the gates' logical targets.
 
@@ -262,7 +262,7 @@ struct GateBatchPlan {
 template <typename FP>
 class PendingGateList {
  public:
-  using PendingGate = gate_batch_internal::PendingGate<FP>;
+  using PendingGate = gate_batch::PendingGate<FP>;
 
   PendingGateList() = default;
   PendingGateList(PendingGateList&&) = default;
@@ -277,7 +277,7 @@ class PendingGateList {
       const Circuit& circuit, unsigned max_gate_qubits,
       unsigned max_controlled_gate_qubits,
       const std::vector<unsigned>& observation_times = {},
-      GateBatchStats* stats = nullptr) {
+      Stats* stats = nullptr) {
     const ScopedTimer timer(stats ? &stats->prepare_seconds : nullptr);
     if (!std::is_sorted(observation_times.begin(), observation_times.end())) {
       return CircuitError::kUnsortedObservationTimes;
@@ -359,7 +359,7 @@ class PendingGateList {
   // Single-tile execution consumes the entire window in order.
   void MarkWindowCompleted() { first_pending_ = gate_end_; }
 
-  void MarkCompleted(const GateBatchPlan& plan) {
+  void MarkCompleted(const Plan& plan) {
     for (auto i : plan.gate_indices) {
       assert(i < Size());
       auto& pending = gates_[first_pending_ + i];
@@ -482,7 +482,7 @@ struct ExecutableGate {
   Controls external_controls;  // Bit positions in the tile index.
 };
 
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 
 }  // namespace qsim
 

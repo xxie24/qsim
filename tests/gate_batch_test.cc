@@ -30,7 +30,7 @@
 #include "../lib/qubit_swap.h"
 
 namespace qsim {
-namespace gate_batch_internal {
+namespace gate_batch {
 namespace {
 
 TEST(TileForTest, WorkersCoverEachIterationExactlyOnce) {
@@ -101,7 +101,7 @@ TEST(GateBatchBuilderTest, LocalControlsDoNotAffectTileSelection) {
     auto result = Gates::FromCircuit(circuit, 6, 4);
     ASSERT_TRUE(std::holds_alternative<Gates>(result));
     const auto& pending = std::get<Gates>(result);
-    GateBatchBuilder<float, Fuser> builder(param, zones, pending);
+    Builder<float, Fuser> builder(param, zones, pending);
     const auto batch = builder.Build({{0}, pending[0].target_mask}, layout);
     ASSERT_TRUE(batch.has_value());
     ASSERT_EQ(batch->size(), 1);
@@ -137,7 +137,7 @@ TEST(GateBatchBuilderTest, RemapsTargetsAndSplitsControlsInPhysicalOrder) {
   const QubitZones zones{0, 4, 6};
   using Fuser = MultiQubitGateFuser<IO>;
   Fuser::Parameter param;
-  GateBatchBuilder<float, Fuser> builder(param, zones, pending);
+  Builder<float, Fuser> builder(param, zones, pending);
   const auto batch = builder.Build({{0}, pending[0].target_mask}, layout);
   ASSERT_TRUE(batch.has_value());
   ASSERT_EQ(batch->size(), 1);
@@ -324,7 +324,7 @@ TEST(PendingGateListTest, RepeatedObservationsDoNotReplayGates) {
 }
 
 }  // namespace
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 }  // namespace qsim
 
 int main(int argc, char** argv) {

@@ -30,23 +30,23 @@
 #include "qubit_layout.h"
 
 namespace qsim {
-namespace gate_batch_internal {
+namespace gate_batch {
 
 // Map gates to physical positions, fuse them, and separate local controls
 // from external controls. The resulting gates own their matrices.
 template <typename FP, typename Fuser>
-class GateBatchBuilder {
+class Builder {
  public:
   using ExecutableBatch = std::vector<ExecutableGate<FP>>;
 
-  GateBatchBuilder(
+  Builder(
       const typename Fuser::Parameter& param, const QubitZones& zones,
-      const PendingGateList<FP>& pending_gates, GateBatchStats* stats = nullptr)
+      const PendingGateList<FP>& pending_gates, Stats* stats = nullptr)
       : param_(param), zones_(zones), pending_gates_(pending_gates),
         stats_(stats) {}
 
   std::optional<ExecutableBatch> Build(
-      const GateBatchPlan& plan, const QubitLayout& layout) const {
+      const Plan& plan, const QubitLayout& layout) const {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     std::vector<MappedGate> mapped;
     mapped.reserve(plan.gate_indices.size());
@@ -78,7 +78,7 @@ class GateBatchBuilder {
 
   // Sort the schedule before constructing mapped gates. Stable sorting
   // preserves the planner's order among gates in the same layer.
-  std::vector<ScheduledGate> ScheduleGates(const GateBatchPlan& plan) const {
+  std::vector<ScheduledGate> ScheduleGates(const Plan& plan) const {
     std::vector<ScheduledGate> schedule;
     schedule.reserve(plan.gate_indices.size());
 
@@ -195,10 +195,10 @@ class GateBatchBuilder {
   const typename Fuser::Parameter& param_;
   const QubitZones zones_;
   const PendingGateList<FP>& pending_gates_;
-  GateBatchStats* stats_;
+  Stats* stats_;
 };
 
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 }  // namespace qsim
 
 #endif  // GATE_BATCH_BUILDER_H_

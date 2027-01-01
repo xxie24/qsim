@@ -30,7 +30,7 @@
 #include "qubit_layout.h"
 
 namespace qsim {
-namespace gate_batch_internal {
+namespace gate_batch {
 
 inline QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
   QubitMask mask = 0;
@@ -128,19 +128,19 @@ class BlockedQubits {
 // Try each maximal feasible cone as a seed. Only the winning tile needs
 // an ordered scan to produce the list of gates to execute.
 template <typename FP>
-class GateBatchPlanner {
+class Planner {
  public:
-  using PendingGateList = gate_batch_internal::PendingGateList<FP>;
+  using PendingGateList = gate_batch::PendingGateList<FP>;
 
-  GateBatchPlanner(
+  Planner(
       const QubitZones& zones, const PendingGateList& pending_gates,
-      const QubitLayout& layout, GateBatchStats* stats = nullptr)
+      const QubitLayout& layout, Stats* stats = nullptr)
       : constraints_(zones, layout),
         pending_gates_(pending_gates),
         layout_(layout),
         stats_(stats) {}
 
-  GateBatchPlan PlanNextGateBatch() const {
+  Plan PlanNextGateBatch() const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
     const auto cones = CollectFeasibleCones();
     const auto maximal_cones = KeepMaximalCones(cones.Candidates());
@@ -258,7 +258,7 @@ class GateBatchPlanner {
     return tile;
   }
 
-  GateBatchPlan BuildPackedPlan(
+  Plan BuildPackedPlan(
       const FeasibleCones& cones, const std::vector<ScoredTile>& ranked,
       QubitMask resident) const {
     if (ranked.empty()) return {};
@@ -277,8 +277,8 @@ class GateBatchPlanner {
     return BuildPlan(best.mask);
   }
 
-  GateBatchPlan BuildPlan(QubitMask tile_mask) const {
-    GateBatchPlan plan;
+  Plan BuildPlan(QubitMask tile_mask) const {
+    Plan plan;
     BlockedQubits blocked;
     // A global phase can still run after every tile qubit is blocked.
     for (std::size_t i = 0; i < pending_gates_.Size(); ++i) {
@@ -295,10 +295,10 @@ class GateBatchPlanner {
   const TileConstraints constraints_;
   const PendingGateList& pending_gates_;
   const QubitLayout& layout_;
-  GateBatchStats* stats_;
+  Stats* stats_;
 };
 
-}  // namespace gate_batch_internal
+}  // namespace gate_batch
 }  // namespace qsim
 
 #endif  // GATE_BATCH_PLANNER_H_
