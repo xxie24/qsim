@@ -27,6 +27,7 @@
 #include "../lib/gate_batch.h"
 #include "../lib/gate_batch_backend_cpu.h"
 #include "../lib/gate_batch_builder.h"
+#include "../lib/gate_batch_planner.h"
 #include "../lib/gate_batch_runner.h"
 #include "../lib/gates_qsim.h"
 #include "../lib/io.h"
@@ -93,6 +94,42 @@ TEST(QubitSwapTest, PreservesDoublePrecision) { CheckQubitSwaps<double>(); }
 using Gates = PendingGateList<float>;
 using TestCircuit =
     Circuit<std::variant<Gate<float>, ControlledGate<float>, Measurement>>;
+
+Plan FirstPlan(const TestCircuit& circuit, unsigned tile_qubits) {
+  const auto gates = std::get<Gates>(Gates::FromCircuit(circuit, 6, 4));
+  const QubitZones zones{1, tile_qubits, circuit.num_qubits};
+  const QubitLayout layout(circuit.num_qubits);
+  return Planner<float>(zones, gates, layout).PlanNextGateBatch();
+}
+
+TEST(GateBatchPlannerTest, PacksIndependentConesAroundFixedLane) {
+  const TestCircuit circuit{
+      6, {GateCZ<float>::Create(0, 1, 2), GateCZ<float>::Create(0, 3, 4),
+          GateX<float>::Create(0, 5)}};
+  // The two CZs fill all four remap slots. The lane is not a gate target.
+  const auto plan = FirstPlan(circuit, 5);
+  EXPECT_EQ(plan.gate_indices, (std::vector<std::size_t>{0, 1}));
+  EXPECT_EQ(plan.target_mask, MakeQubitMask({1, 2, 3, 4}));
+}
+
+TEST(GateBatchPlannerTest, OnlyDiagonalGatesCanPassDeferredCZ) {
+  const TestCircuit circuit{
+      5, {GateCZ<float>::Create(0, 1, 4), GateCZ<float>::Create(1, 1, 2),
+          GateHd<float>::Create(2, 1)}};
+  // The resident CZ can pass the first CZ. The Hadamard must wait for both.
+  const auto plan = FirstPlan(circuit, 3);
+  EXPECT_EQ(plan.gate_indices, (std::vector<std::size_t>{1}));
+}
+
+TEST(GateBatchPlannerTest, DeferredControlDependencyBlocksLaterTargets) {
+  const TestCircuit circuit{
+      5, {GateCZ<float>::Create(0, 1, 2), GateHd<float>::Create(1, 4),
+          GateX<float>::Create(2, 1).ControlledBy({4}),
+          GateHd<float>::Create(3, 1)}};
+  // Deferring H(4) blocks the controlled X, which in turn blocks H(1).
+  const auto plan = FirstPlan(circuit, 3);
+  EXPECT_EQ(plan.gate_indices, (std::vector<std::size_t>{0}));
+}
 
 using Simulator = SimulatorBasic<SequentialFor>;
 using Runner = GateBatchRunner<
