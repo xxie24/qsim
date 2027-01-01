@@ -15,9 +15,11 @@
 // Benchmark application for the gate-batch runner.
 
 #include <algorithm>
+#include <charconv>
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -47,12 +49,22 @@ struct Options {
   bool denormals_are_zeros = false;
 };
 
+constexpr char usage[] = "usage:\n  ./qsim_gate_batch -c circuit -d maxtime "
+                         "-s seed -t threads -f max_fused_size "
+                         "-l tile_qubits -v verbosity -z\n";
+
+unsigned ParseUnsigned(int option, const char* arg) {
+  unsigned value;
+  const char* end = arg + std::strlen(arg);
+  const auto result = std::from_chars(arg, end, value);
+  if (result.ec != std::errc{} || result.ptr != end) {
+    qsim::IO::errorf("invalid value for -%c: %s.\n", option, arg);
+    exit(1);
+  }
+  return value;
+}
+
 Options GetOptions(int argc, char* argv[]) {
-  constexpr char usage[] =
-      "usage:\n  ./qsim_gate_batch -c circuit "
-      "-d maxtime -s seed -t threads "
-      "-f max_fused_size -l tile_qubits "
-      "-v verbosity -z\n";
   Options opt;
   int k;
   while ((k = getopt(argc, argv, "c:d:s:t:f:l:v:z")) != -1) {
@@ -61,22 +73,22 @@ Options GetOptions(int argc, char* argv[]) {
         opt.circuit_file = optarg;
         break;
       case 'd':
-        opt.maxtime = std::atoi(optarg);
+        opt.maxtime = ParseUnsigned(k, optarg);
         break;
       case 's':
-        opt.seed = std::atoi(optarg);
+        opt.seed = ParseUnsigned(k, optarg);
         break;
       case 't':
-        opt.num_threads = std::atoi(optarg);
+        opt.num_threads = ParseUnsigned(k, optarg);
         break;
       case 'f':
-        opt.max_fused_size = std::atoi(optarg);
+        opt.max_fused_size = ParseUnsigned(k, optarg);
         break;
       case 'l':
-        opt.tile_qubits = std::atoi(optarg);
+        opt.tile_qubits = ParseUnsigned(k, optarg);
         break;
       case 'v':
-        opt.verbosity = std::atoi(optarg);
+        opt.verbosity = ParseUnsigned(k, optarg);
         break;
       case 'z':
         opt.denormals_are_zeros = true;
@@ -86,11 +98,16 @@ Options GetOptions(int argc, char* argv[]) {
         exit(1);
     }
   }
-  if (opt.circuit_file.empty()) {
-    qsim::IO::errorf(usage);
-    exit(1);
-  }
   return opt;
+}
+
+bool ValidateOptions(const Options& opt) {
+  if (opt.circuit_file.empty()) {
+    qsim::IO::errorf("circuit file is not provided.\n");
+    qsim::IO::errorf(usage);
+    return false;
+  }
+  return true;
 }
 
 template <typename StateSpace, typename QubitMappedState>
@@ -114,6 +131,7 @@ int main(int argc, char* argv[]) {
   using namespace qsim;
 
   auto opt = GetOptions(argc, argv);
+  if (!ValidateOptions(opt)) return 1;
 
   Circuit<Operation<float>> circuit;
   if (!CircuitQsimParser<IOFile>::FromFile(
@@ -144,9 +162,8 @@ int main(int argc, char* argv[]) {
   }
   state_space.SetStateZero(state.state);
 
-  if (Runner::Run(param, circuit, state)) {
-    PrintAmplitudes(circuit.num_qubits, state_space, state);
-  }
+  if (!Runner::Run(param, circuit, state)) return 1;
 
+  PrintAmplitudes(circuit.num_qubits, state_space, state);
   return 0;
 }
