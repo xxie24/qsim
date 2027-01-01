@@ -24,6 +24,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -189,15 +190,10 @@ class GateBatchRunner {
   using Builder = gate_batch::Builder<fp_type, Fuser>;
   using PendingGateList = gate_batch::PendingGateList<fp_type>;
 
-  template <typename Callback>
   struct StateObserver {
     const std::vector<unsigned>& times;
-    Callback observe;
+    std::function<void(unsigned)> observe;
   };
-
-  template <typename Callback>
-  StateObserver(const std::vector<unsigned>&, Callback)
-      -> StateObserver<Callback>;
 
   // Whether Run undoes the qubit permutation the batches leave behind.
   enum class QubitOrderOnExit { kRestoreIdentity, kKeepPermuted };
@@ -235,11 +231,11 @@ class GateBatchRunner {
     return false;
   }
 
-  template <typename Circuit, typename Callback = void (*)(unsigned)>
+  template <typename Circuit>
   bool SimulateCircuit(
       const Circuit& circuit, QubitOrderOnExit order,
       std::vector<MeasurementResult>& results,
-      const StateObserver<Callback>& observer = {{}, [](unsigned) {}}) {
+      const StateObserver& observer = {{}, nullptr}) {
     auto pending_gates = PrepareSimulation(circuit, observer.times);
     if (!pending_gates) return false;
 
