@@ -42,49 +42,10 @@
 
 namespace qsim {
 
-namespace gate_batch {
-
-// Move targets into the highest available tile positions above the SIMD
-// lanes. Update the layout and return the same swaps for the backend.
-class GreedyQubitPlacement {
- public:
-  explicit GreedyQubitPlacement(const QubitZones& zones) : zones_(zones) {}
-
-  std::vector<PositionSwap> Place(QubitMask targets, QubitLayout& layout) const {
-    std::vector<PositionSwap> swaps;
-    auto evict_position = zones_.tile_qubits;
-    ForEachQubit(targets, [&](unsigned q) {
-      const auto position = layout.PhysicalPositionOf(q);
-      if (position < zones_.tile_qubits) return;
-
-      do {
-        assert(evict_position > zones_.lane_qubits);
-        --evict_position;
-      } while (Contains(targets, layout.LogicalQubitAt(evict_position)));
-      swaps.push_back({evict_position, position});
-    });
-
-    for (const auto& swap : swaps) {
-      layout.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
-    }
-    return swaps;
-  }
-
- private:
-  QubitZones zones_;
-};
-
-}  // namespace gate_batch
-
-// Derive from these defaults to override either algorithm independently, or
-// pass a custom planner template directly. A placement strategy takes the
-// zones at construction. Place(targets, layout) updates the layout and
-// returns the physical swaps to apply to the state.
 template <typename FP,
           template <typename...> class Planner = gate_batch::Planner>
 struct DefaultGateBatchAlgorithms {
   using GateBatchPlanner = Planner<FP>;
-  using QubitPlacement = gate_batch::GreedyQubitPlacement;
 };
 
 // Use a fuser such as MultiQubitGateFuser whose parameters include
@@ -103,7 +64,7 @@ class GateBatchRunner {
 
  private:
   using Planner = typename GateBatchAlgorithms::GateBatchPlanner;
-  using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
+  using QubitPlacement = typename GateBatchBackend::QubitPlacement;
 
   template <typename ObserverFunc>
   using EnableIfObserverFunc = std::enable_if_t<
@@ -332,13 +293,13 @@ class GateBatchRunner {
     if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
 
     const Planner planner(zones_, pending_gates, layout_, &stats_);
-    const QubitPlacement placement(zones_);
 
     while (pending_gates.HasPendingGates()) {
       const auto plan = planner.PlanNextGateBatch();
       if (plan.gate_indices.empty()) return ReportPlanningFailure();
 
-      const auto swaps = placement.Place(plan.target_mask, layout_);
+      const auto swaps =
+          QubitPlacement::Place(plan.target_mask, zones_, layout_);
       backend_.ApplySwaps(swaps);
 
       const auto gates = builder.Build(plan, layout_);

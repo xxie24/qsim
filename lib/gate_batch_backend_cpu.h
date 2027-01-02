@@ -37,6 +37,31 @@ namespace qsim {
 
 namespace gate_batch {
 
+// Move targets into the highest available tile positions above the SIMD
+// lanes. Update the layout and return the same swaps for the backend.
+struct GreedyQubitPlacement {
+  static std::vector<PositionSwap> Place(
+      QubitMask targets, const QubitZones& zones, QubitLayout& layout) {
+    std::vector<PositionSwap> swaps;
+    auto evict_position = zones.tile_qubits;
+    ForEachQubit(targets, [&](unsigned q) {
+      const auto position = layout.PhysicalPositionOf(q);
+      if (position < zones.tile_qubits) return;
+
+      do {
+        assert(evict_position > zones.lane_qubits);
+        --evict_position;
+      } while (Contains(targets, layout.LogicalQubitAt(evict_position)));
+      swaps.push_back({evict_position, position});
+    });
+
+    for (const auto& swap : swaps) {
+      layout.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
+    }
+    return swaps;
+  }
+};
+
 // Leave thread placement to the OpenMP runtime and the caller.
 inline unsigned ActiveThreadCount(unsigned num_threads) {
   if (num_threads == 0) return 0;  // Prepare() rejects an invalid request.
@@ -103,6 +128,7 @@ struct ReplaceFor<SimulatorT<For, Rest...>, NewFor> {
 template <typename IO, typename Simulator>
 class CpuGateBatchBackend {
  public:
+  using QubitPlacement = gate_batch::GreedyQubitPlacement;
   using StateSpace = typename Simulator::StateSpace;
   using State = typename StateSpace::State;
   using fp_type = typename StateSpace::fp_type;
