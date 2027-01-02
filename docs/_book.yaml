@@ -49,6 +49,8 @@ upper_tabs:
          path: /qsim/choose_hw
        - title: "Command line reference"
          path: /qsim/usage
+       - title: "How gate batching works"
+         path: /qsim/gate_batch
        - title: "Python interface"
          path: /qsim/cirq_interface
        - title: "C++ templates"

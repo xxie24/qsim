@@ -330,6 +330,30 @@ cc_test(
 )
 
 cc_test(
+    name = "gate_batch_test",
+    size = "small",
+    srcs = ["gate_batch_test.cc"],
+    copts = select({
+        ":windows": windows_copts,
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//lib:circuit",
+        "//lib:fuser_mqubit",
+        "//lib:gate",
+        "//lib:gate_appl",
+        "//lib:gates_qsim",
+        "//lib:io",
+        "//lib:qubit_layout",
+        "//lib:qubit_swap",
+        "//lib:run_qsim_gate_batch",
+        "//lib:seqfor",
+        "//lib:simulator_basic",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "run_qsim_test",
     size = "small",
     srcs = ["run_qsim_test.cc"],

@@ -1,0 +1,395 @@
+// Copyright 2026 Google LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Bring each batch's targets into the tile and reuse the resulting layout
+// across batches. Observers see logical qubit order. A QubitMappedState
+// lets the caller keep the final layout and avoid restoring the state.
+//
+// See docs/gate_batch.md for the execution pipeline and a worked example.
+
+#ifndef GATE_BATCH_RUNNER_H_
+#define GATE_BATCH_RUNNER_H_
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <random>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "gate.h"
+#include "gate_batch.h"
+#include "gate_batch_builder.h"
+#include "gate_batch_planner.h"
+#include "operation_base.h"
+#include "qubit_layout.h"
+#include "util.h"
+
+namespace qsim {
+
+template <typename FP,
+          template <typename...> class Planner = gate_batch::Planner>
+struct DefaultGateBatchAlgorithms {
+  using GateBatchPlanner = Planner<FP>;
+};
+
+// Use a fuser such as MultiQubitGateFuser whose parameters include
+// max_fused_size and which returns every ordinary gate as a FusedGate.
+template <typename IO, typename Fuser, typename GateBatchBackend,
+          typename RGen = std::mt19937,
+          typename GateBatchAlgorithms =
+              DefaultGateBatchAlgorithms<typename GateBatchBackend::fp_type>>
+class GateBatchRunner {
+ public:
+  using StateSpace = typename GateBatchBackend::StateSpace;
+  using State = typename GateBatchBackend::State;
+  using MeasurementResult = typename StateSpace::MeasurementResult;
+  using QubitMappedState = qsim::QubitMappedState<State>;
+  using fp_type = typename GateBatchBackend::fp_type;
+
+ private:
+  using Planner = typename GateBatchAlgorithms::GateBatchPlanner;
+
+  template <typename ObserverFunc>
+  using EnableIfObserverFunc = std::enable_if_t<
+      std::is_invocable_v<
+          ObserverFunc, unsigned, const StateSpace&, const State&>,
+      int>;
+
+ public:
+  struct Parameter : public Fuser::Parameter, public GateBatchBackend::Parameter {
+    Parameter() { this->max_fused_size = 3; }
+
+    // The CPU backend caps a requested width at the circuit size.
+    // Leave unset for automatic tile selection.
+    std::optional<unsigned> tile_qubits;
+    uint64_t seed = 1;
+  };
+
+  // Run with either state type and discard the measurement record.
+  template <typename Circuit, typename OutputState,
+            std::enable_if_t<std::is_same_v<OutputState, State> ||
+                                 std::is_same_v<OutputState, QubitMappedState>,
+                             int> = 0>
+  static bool Run(const Parameter& param, const Circuit& circuit,
+                  OutputState& state) {
+    std::vector<MeasurementResult> ignored;
+    return Run(param, circuit, state, ignored);
+  }
+
+  // Appends measurements and leaves the state in standard qubit order.
+  template <typename Circuit>
+  static bool Run(const Parameter& param, const Circuit& circuit, State& state,
+                  std::vector<MeasurementResult>& measurement_results) {
+    QubitLayout layout(circuit.num_qubits);
+    return RunWithLayout(param, circuit, state, layout, measurement_results,
+                         QubitOrderOnExit::kRestoreIdentity);
+  }
+
+  // Appends measurements and retains the final layout in state.layout.
+  template <typename Circuit>
+  static bool Run(const Parameter& param, const Circuit& circuit,
+                  QubitMappedState& state,
+                  std::vector<MeasurementResult>& measurement_results) {
+    return RunWithLayout(param, circuit, state.state, state.layout,
+                         measurement_results, QubitOrderOnExit::kKeepPermuted);
+  }
+
+  // Start in |0...0> and observe the final state of a nonempty circuit.
+  template <typename Circuit, typename ObserverFunc,
+            EnableIfObserverFunc<ObserverFunc> = 0>
+  static bool Run(
+      const Parameter& param, const Circuit& circuit,
+      ObserverFunc observe) {
+    const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
+    auto state = CreateZeroState(state_space, circuit.num_qubits);
+    if (!state || !Run(param, circuit, *state)) return false;
+    if (!circuit.ops.empty()) observe(0u, state_space, *state);
+    return true;
+  }
+
+  // At each requested time, finish all gates and measurements through that
+  // time, restore logical qubit order, then call observe(k, state_space, state).
+  // Stop requesting observations once the circuit has finished.
+  template <typename Circuit, typename ObserverFunc,
+            EnableIfObserverFunc<ObserverFunc> = 0>
+  static bool Run(
+      const Parameter& param, const std::vector<unsigned>& observation_times,
+      const Circuit& circuit, ObserverFunc observe) {
+    const StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
+    auto state = CreateZeroState(state_space, circuit.num_qubits);
+    if (!state) return false;
+    QubitLayout layout(circuit.num_qubits);
+    GateBatchRunner runner(param, circuit.num_qubits, *state, layout);
+    const StateObserver observer{
+        observation_times, [&](unsigned k) { observe(k, state_space, *state); }};
+    std::vector<MeasurementResult> ignored;
+    return runner.SimulateCircuit(
+        circuit, QubitOrderOnExit::kKeepPermuted, ignored, observer);
+  }
+
+ private:
+  using Builder = gate_batch::Builder<fp_type, Fuser>;
+  using PendingGateList = gate_batch::PendingGateList<fp_type>;
+
+  static std::optional<State> CreateZeroState(
+      const StateSpace& state_space, unsigned num_qubits) {
+    State state = state_space.Create(num_qubits);
+    if (state_space.IsNull(state)) {
+      IO::errorf("not enough memory: is the number of qubits too large?\n");
+      return std::nullopt;
+    }
+    state_space.SetStateZero(state);
+    return state;
+  }
+
+  struct StateObserver {
+    const std::vector<unsigned>& times;
+    std::function<void(unsigned)> observe;
+  };
+
+  // Whether Run undoes the qubit permutation the batches leave behind.
+  enum class QubitOrderOnExit { kRestoreIdentity, kKeepPermuted };
+
+  template <typename Circuit>
+  static bool RunWithLayout(
+      const Parameter& param, const Circuit& circuit, State& state,
+      QubitLayout& layout, std::vector<MeasurementResult>& measurement_results,
+      QubitOrderOnExit order) {
+    if (!SizesMatch(circuit.num_qubits, state.num_qubits()) ||
+        !SizesMatch(circuit.num_qubits, layout.NumQubits())) {
+      return false;
+    }
+    GateBatchRunner runner(param, circuit.num_qubits, state, layout);
+    return runner.SimulateCircuit(circuit, order, measurement_results);
+  }
+
+  GateBatchRunner(
+      const Parameter& param, unsigned num_qubits, State& state,
+      QubitLayout& layout)
+      : param_(param),
+        backend_(param, num_qubits, state, &stats_),
+        zones_(backend_.Zones()),
+        layout_(layout),
+        rgen_(param.seed) {
+    assert(layout_.NumQubits() == num_qubits);
+  }
+
+  static bool SizesMatch(unsigned circuit_qubits, unsigned state_qubits) {
+    if (circuit_qubits == state_qubits) return true;
+    IO::errorf(
+        "qsim_gate_batch: the circuit has %u qubits but the state "
+        "has %u.\n",
+        circuit_qubits, state_qubits);
+    return false;
+  }
+
+  template <typename Circuit>
+  bool SimulateCircuit(
+      const Circuit& circuit, QubitOrderOnExit order,
+      std::vector<MeasurementResult>& results,
+      const StateObserver& observer = {{}, nullptr}) {
+    auto pending_gates = PrepareSimulation(circuit, observer.times);
+    if (!pending_gates) return false;
+
+    const auto simulation_start = StartSimulationClock();
+    for (std::size_t k = 0; k < observer.times.size(); ++k) {
+      if (pending_gates->AllOperationsCompleted()) break;
+      if (!ExecuteOperations(*pending_gates, results, observer.times[k])) {
+        return false;
+      }
+      RestoreIdentityQubitOrder();
+      observer.observe(unsigned(k));
+    }
+
+    if (!ExecuteOperations(*pending_gates, results)) return false;
+    if (order == QubitOrderOnExit::kRestoreIdentity) {
+      RestoreIdentityQubitOrder();
+    }
+    FinishSimulation(simulation_start);
+    return true;
+  }
+
+  template <typename Circuit>
+  std::optional<PendingGateList> PrepareSimulation(
+      const Circuit& circuit,
+      const std::vector<unsigned>& observation_times) {
+    if (!ValidateParameters() || !backend_.Prepare()) return std::nullopt;
+
+    auto result = PendingGateList::FromCircuit(
+        circuit, GateBatchBackend::kMaxGateQubits,
+        GateBatchBackend::kMaxControlledGateQubits, observation_times, &stats_);
+    if (const auto* error = std::get_if<gate_batch::CircuitError>(&result)) {
+      IO::errorf("qsim_gate_batch: %s.\n",
+                 gate_batch::CircuitErrorMessage(*error));
+      return std::nullopt;
+    }
+
+    return std::get<PendingGateList>(std::move(result));
+  }
+
+  // Execute through the observation time, or finish the circuit if omitted.
+  bool ExecuteOperations(
+      PendingGateList& pending_gates,
+      std::vector<MeasurementResult>& measurement_results,
+      std::optional<unsigned> observation_time = std::nullopt) {
+    while (true) {
+      const auto* measurement = pending_gates.OpenNextWindow(observation_time);
+      if (!ExecuteWindow(pending_gates)) return false;
+      if (!measurement) return true;
+      if (!Measure(*measurement, measurement_results)) return false;
+      pending_gates.MarkMeasurementCompleted();
+    }
+  }
+
+  bool ValidateParameters() const {
+    if (param_.max_fused_size < 2) {
+      IO::errorf("qsim_gate_batch: max_fused_size must be at least 2.\n");
+      return false;
+    }
+    if (param_.max_fused_size > GateBatchBackend::kMaxGateQubits) {
+      IO::errorf(
+          "qsim_gate_batch: max_fused_size must be at most %u.\n",
+          GateBatchBackend::kMaxGateQubits);
+      return false;
+    }
+    return true;
+  }
+
+  bool SimulateSingleTile(
+      const Builder& builder, PendingGateList& pending_gates) {
+    const auto gates = builder.BuildSingleTile(pending_gates, layout_);
+    if (!gates) return ReportBuildFailure();
+    backend_.ExecuteBatch(*gates);
+    pending_gates.MarkWindowCompleted();
+    return true;
+  }
+
+  static bool ReportBuildFailure() {
+    IO::errorf("qsim_gate_batch: fuser failed on a gate batch.\n");
+    return false;
+  }
+
+  bool ExecuteWindow(PendingGateList& pending_gates) {
+    if (pending_gates.empty()) return true;
+
+    const Builder builder(param_, zones_, &stats_);
+    if (zones_.IsSingleTile()) {
+      return SimulateSingleTile(builder, pending_gates);
+    }
+
+    const Planner planner(zones_, layout_, &stats_);
+
+    while (!pending_gates.empty()) {
+      const auto remap_cost_estimator = backend_.MakeRemapCost(layout_);
+      const auto plan = planner.PlanNext(pending_gates, remap_cost_estimator);
+      if (plan.empty()) return ReportPlanningFailure();
+
+      backend_.PlaceQubits(plan.target_mask, layout_);
+
+      const auto gates = builder.Build(pending_gates, plan, layout_);
+      if (!gates) return ReportBuildFailure();
+
+      backend_.ExecuteBatch(*gates);
+      pending_gates.MarkCompleted(plan);
+    }
+    return true;
+  }
+
+  bool ReportPlanningFailure() const {
+    IO::errorf(
+        "qsim_gate_batch: a gate does not fit the remap slots "
+        "of %u tile qubits; use a larger tile_qubits.\n",
+        zones_.tile_qubits);
+    return false;
+  }
+
+  bool Measure(const Measurement& measurement,
+               std::vector<MeasurementResult>& measurement_results) {
+    Qubits physical_qubits;
+    for (unsigned q : measurement.qubits) {
+      physical_qubits.push_back(layout_.PhysicalPositionOf(q));
+    }
+    auto result = backend_.Measure(physical_qubits, rgen_);
+    if (!result.valid) {
+      IO::errorf("qsim_gate_batch: measurement failed.\n");
+      return false;
+    }
+    // bitstring follows the requested qubit order. Rewrite position-indexed
+    // fields into logical coordinates before exposing the result.
+    result.mask = 0;
+    result.bits = 0;
+    for (std::size_t i = 0; i < measurement.qubits.size(); ++i) {
+      const auto bit = uint64_t{1} << measurement.qubits[i];
+      result.mask |= bit;
+      if (result.bitstring[i]) result.bits |= bit;
+    }
+    measurement_results.push_back(std::move(result));
+    return true;
+  }
+
+  void RestoreIdentityQubitOrder() {
+    while (true) {
+      const auto swaps = layout_.StepTowardIdentity();
+      if (swaps.empty()) break;
+      backend_.ApplySwaps(swaps);
+      ++stats_.num_restore_passes;
+    }
+  }
+
+  double StartSimulationClock() {
+    backend_.Synchronize();
+    return GetTime();
+  }
+
+  // Waits for the backend to finish all work, then logs the run's summary.
+  void FinishSimulation(double simulation_start) {
+    backend_.Synchronize();
+    LogSimulationSummary(simulation_start);
+  }
+
+  void LogSimulationSummary(double simulation_start) const {
+    if (param_.verbosity == 0) return;
+
+    const auto& s = stats_;
+    IO::messagef("simu time is %g seconds.\n", GetTime() - simulation_start);
+    IO::messagef(
+        "gate-batch runner: %u gate batches, %u restore passes, "
+        "%u raw gates, %u executable gates, %u qubit swaps, %u measurements.\n",
+        s.num_gate_batches, s.num_restore_passes, s.num_raw_gates,
+        s.num_executable_gates, s.num_swaps, s.num_measurements);
+    if (param_.verbosity > 1) {
+      IO::messagef(
+          "breakdown: prepare %g s, plan %g s, swap passes %g s, fuse %g s, "
+          "gate passes %g s, measure %g s.\n",
+          s.prepare_seconds, s.plan_seconds, s.swap_seconds, s.fuse_seconds,
+          s.gate_seconds, s.measure_seconds);
+    }
+  }
+
+  const Parameter& param_;
+  gate_batch::Stats stats_;
+  GateBatchBackend backend_;
+  const gate_batch::QubitZones zones_;
+  QubitLayout& layout_;
+  RGen rgen_;
+};
+
+}  // namespace qsim
+
+#endif  // GATE_BATCH_RUNNER_H_

@@ -565,6 +565,36 @@ cc_library(
 )
 
 cc_library(
+    name = "qubit_layout",
+    hdrs = ["qubit_layout.h"],
+)
+
+cc_library(
+    name = "qubit_swap",
+    hdrs = ["qubit_swap.h"],
+    deps = [":qubit_layout"],
+)
+
+cc_library(
+    name = "run_qsim_gate_batch",
+    hdrs = [
+        "gate_batch.h",
+        "gate_batch_backend_cpu.h",
+        "gate_batch_builder.h",
+        "gate_batch_planner.h",
+        "gate_batch_runner.h",
+    ],
+    deps = [
+        ":gate",
+        ":matrix",
+        ":operation_base",
+        ":qubit_layout",
+        ":qubit_swap",
+        ":util",
+    ],
+)
+
+cc_library(
     name = "run_qsimh",
     hdrs = ["run_qsimh.h"],
     deps = [
