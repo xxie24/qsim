@@ -254,7 +254,6 @@ struct PendingGate {
   }
 
   bool IsMultiTarget() const { return PopCount(target_mask) >= 2; }
-  bool TargetsFit(QubitMask tile) const { return (target_mask & ~tile) == 0; }
 
   const Gate<FP>* gate;
   const ControlledGate<FP>* controlled_gate = nullptr;

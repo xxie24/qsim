@@ -36,13 +36,14 @@ namespace gate_batch {
 struct TileConstraints {
   TileConstraints(const QubitZones& zones, const QubitLayout& layout)
       : tile_qubits(zones.tile_qubits),
-        lanes(QubitsBelow(layout, std::min(zones.lane_qubits, tile_qubits))) {}
+        lane_mask(QubitsBelow(
+            layout, std::min(zones.lane_qubits, tile_qubits))) {}
 
-  unsigned tile_qubits;
-  QubitMask lanes;
+  const unsigned tile_qubits;
+  const QubitMask lane_mask;
 
   bool Fits(QubitMask targets) const {
-    return PopCount(targets | lanes) <= tile_qubits;
+    return PopCount(targets | lane_mask) <= tile_qubits;
   }
 };
 
@@ -68,20 +69,21 @@ class ConeHistory {
   // On one wire, a diagonal gate can pass the diagonal gates since the
   // last non-diagonal gate. A non-diagonal gate must wait for both histories.
   struct QubitHistory {
-    QubitMask non_diagonal = 0;
-    QubitMask diagonal = 0;
+    QubitMask non_diagonal_targets = 0;
+    QubitMask diagonal_targets = 0;
 
     QubitMask RequiredTargets(bool is_diagonal) const {
-      return is_diagonal ? non_diagonal : non_diagonal | diagonal;
+      if (is_diagonal) return non_diagonal_targets;
+      return non_diagonal_targets | diagonal_targets;
     }
 
     void Record(QubitMask cone, bool is_diagonal) {
       if (is_diagonal) {
-        diagonal |= cone;
+        diagonal_targets |= cone;
       } else {
         // The new cone already includes all earlier diagonal requirements.
-        non_diagonal = cone;
-        diagonal = 0;
+        non_diagonal_targets = cone;
+        diagonal_targets = 0;
       }
     }
   };
@@ -92,33 +94,8 @@ class ConeHistory {
   std::array<QubitHistory, kMaxBitmaskQubits> wires_{};
 };
 
-// A deferred gate blocks later gates on its targets and controls.
-// Diagonal gates can pass other deferred diagonal gates.
-class BlockedQubits {
- public:
-  template <typename FP>
-  bool IsBlocked(const PendingGate<FP>& gate) const {
-    const QubitMask blocked =
-        gate.is_diagonal ? non_diagonal_ : (non_diagonal_ | diagonal_);
-    return (gate.all_mask & blocked) != 0;
-  }
-
-  template <typename FP>
-  void MarkBlocked(const PendingGate<FP>& gate) {
-    if (gate.is_diagonal) {
-      diagonal_ |= gate.all_mask;
-    } else {
-      non_diagonal_ |= gate.all_mask;
-    }
-  }
-
- private:
-  QubitMask non_diagonal_ = 0;
-  QubitMask diagonal_ = 0;
-};
-
-// Try each maximal feasible cone as a seed. Only the winning tile needs
-// an ordered scan to produce the list of gates to execute.
+// Try merging other cones into each maximal cone. Select the gates whose
+// full dependencies fit in the chosen batch, preserving circuit order.
 template <typename FP>
 class Planner {
  public:
@@ -133,51 +110,63 @@ class Planner {
                 const RemapCost& remap_cost_estimator) const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
 
-    const auto cones = CollectFeasibleCones(pending_gates);
-    const auto score = [&](QubitMask tile) {
-      return cones.Work(tile) - remap_cost_estimator(tile);
+    GateCones cones(constraints_);
+    for (std::size_t i = 0; i < pending_gates.Size(); ++i) {
+      cones.ProcessGate(i, pending_gates[i]);
+    }
+
+    const auto maximal_cones = cones.MaximalCones();
+    if (maximal_cones.empty()) return {};
+
+    const auto score = [&](QubitMask qubits) {
+      return cones.Work(qubits) - remap_cost_estimator(qubits);
     };
-
-    const auto seeds = cones.MaximalCones();
-    const auto ranked_seeds = RankCones(seeds, score);
-    if (ranked_seeds.empty()) return {};
-
-    const auto tile = SelectBestTile(ranked_seeds, score);
-    return BuildPlan(pending_gates, tile);
+    const auto batch_qubits = ChooseBatchQubits(maximal_cones, score);
+    return cones.BuildPlan(pending_gates, batch_qubits);
   }
 
  private:
-  struct ScoredTile {
+  struct ScoredQubits {
     double score;
     QubitMask mask;
 
-    bool operator>(const ScoredTile& other) const {
+    bool operator>(const ScoredQubits& other) const {
       return score > other.score;
     }
   };
 
-  // Keep one mask per feasible gate so equal cones each contribute to the
-  // score. Global phases count as gates with no targets.
-  struct FeasibleCones {
-    std::vector<QubitMask> zero_or_one_target;
-    std::vector<QubitMask> multi_target;
+  // Keep feasible cones in pending order so scoring and plan construction
+  // use the same dependency check. Equal cones contribute once per gate.
+  class GateCones {
+   public:
+    explicit GateCones(const TileConstraints& constraints)
+        : constraints_(constraints) {}
+
+    void ProcessGate(std::size_t index, const PendingGate<FP>& gate) {
+      // Even an infeasible gate constrains the gates that follow it.
+      const auto targets = history_.Advance(gate);
+      if (!constraints_.Fits(targets)) return;
+
+      cones_.push_back(
+          {targets | constraints_.lane_mask, index, gate.IsMultiTarget()});
+    }
 
     std::vector<QubitMask> MaximalCones() const {
       std::vector<QubitMask> masks;
-      masks.reserve(zero_or_one_target.size() + multi_target.size());
-      masks.insert(
-          masks.end(), zero_or_one_target.begin(), zero_or_one_target.end());
-      masks.insert(masks.end(), multi_target.begin(), multi_target.end());
+      masks.reserve(cones_.size());
+      for (const auto& cone : cones_) masks.push_back(cone.mask);
 
-      // Remove duplicates, then visit larger masks before their subsets.
-      std::sort(masks.begin(), masks.end());
-      masks.erase(std::unique(masks.begin(), masks.end()), masks.end());
-      std::sort(masks.begin(), masks.end(), [](QubitMask a, QubitMask b) {
+      // Visit supersets first so we only need to check previously kept masks.
+      const auto larger_first = [](QubitMask a, QubitMask b) {
         const unsigned pa = PopCount(a);
         const unsigned pb = PopCount(b);
         return pa != pb ? pa > pb : a < b;
-      });
+      };
+      std::sort(masks.begin(), masks.end(), larger_first);
+      masks.erase(std::unique(masks.begin(), masks.end()), masks.end());
 
+      // Starting from maximal cones limits the search. A smaller cone
+      // can still score higher if it avoids a remapping pass.
       std::vector<QubitMask> maximal;
       maximal.reserve(masks.size());
       for (QubitMask cone : masks) {
@@ -189,91 +178,87 @@ class Planner {
       return maximal;
     }
 
-    double Work(QubitMask tile) const {
+    double Work(QubitMask qubits) const {
       constexpr double kGateWeight = 0.25;
       constexpr double kMultiTargetBonus = 4.0;
 
-      // A gate can run when the tile contains its entire cone.
-      const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
-      const auto num_basic = std::count_if(
-          zero_or_one_target.begin(), zero_or_one_target.end(), fits);
-      const auto num_multi =
-          std::count_if(multi_target.begin(), multi_target.end(), fits);
-      return (num_basic + num_multi) * kGateWeight +
-             num_multi * kMultiTargetBonus;
+      std::size_t num_gates = 0;
+      std::size_t num_multi = 0;
+      for (const auto& cone : cones_) {
+        if (!cone.Fits(qubits)) continue;
+        ++num_gates;
+        num_multi += cone.multi_target;
+      }
+      return num_gates * kGateWeight + num_multi * kMultiTargetBonus;
     }
+
+    Plan BuildPlan(const PendingGateList& pending_gates,
+                   QubitMask batch_qubits) const {
+      Plan plan;
+      for (const auto& cone : cones_) {
+        if (cone.Fits(batch_qubits)) {
+          plan.AddGate(cone.index, pending_gates[cone.index].target_mask);
+        }
+      }
+      return plan;
+    }
+
+   private:
+    struct GateCone {
+      QubitMask mask;
+      std::size_t index;
+      bool multi_target;
+
+      // The mask includes every pending prerequisite, so a subset test
+      // also checks dependencies carried through controls.
+      bool Fits(QubitMask qubits) const { return (mask & ~qubits) == 0; }
+    };
+
+    const TileConstraints constraints_;
+    ConeHistory history_;
+    std::vector<GateCone> cones_;
   };
 
-  FeasibleCones CollectFeasibleCones(
-      const PendingGateList& pending_gates) const {
-    ConeHistory history;
-    FeasibleCones cones;
-    for (const auto& gate : pending_gates) {
-      // Even a cone that exceeds capacity constrains later gates.
-      const auto cone = history.Advance(gate);
-      if (!constraints_.Fits(cone)) continue;
-
-      auto& masks = gate.IsMultiTarget() ? cones.multi_target
-                                         : cones.zero_or_one_target;
-      masks.push_back(constraints_.lanes | cone);
+  template <typename Score>
+  static std::vector<ScoredQubits> RankCones(
+      const std::vector<QubitMask>& maximal_cones, const Score& score) {
+    std::vector<ScoredQubits> ranked_cones;
+    ranked_cones.reserve(maximal_cones.size());
+    for (QubitMask cone : maximal_cones) {
+      ranked_cones.push_back({score(cone), cone});
     }
-    return cones;
+
+    std::sort(ranked_cones.begin(), ranked_cones.end(), std::greater<>());
+    return ranked_cones;
+  }
+
+  QubitMask MergeCones(QubitMask initial_cone,
+                       const std::vector<ScoredQubits>& ranked_cones) const {
+    QubitMask batch_qubits = initial_cone;
+    for (const auto& cone : ranked_cones) {
+      const QubitMask merged = batch_qubits | cone.mask;
+      if (constraints_.Fits(merged)) batch_qubits = merged;
+    }
+    return batch_qubits;
   }
 
   template <typename Score>
-  static std::vector<ScoredTile> RankCones(
-      const std::vector<QubitMask>& seeds, const Score& score) {
-    std::vector<ScoredTile> ranked_seeds;
-    ranked_seeds.reserve(seeds.size());
-    for (QubitMask seed : seeds) {
-      ranked_seeds.push_back({score(seed), seed});
-    }
+  QubitMask ChooseBatchQubits(
+      const std::vector<QubitMask>& maximal_cones, const Score& score) const {
+    const auto ranked_cones = RankCones(maximal_cones, score);
 
-    std::sort(ranked_seeds.begin(), ranked_seeds.end(), std::greater<>());
-    return ranked_seeds;
-  }
+    // Merging cones can cost more in swaps than it gains in useful work.
+    ScoredQubits best = ranked_cones.front();
+    for (const auto& cone : ranked_cones) {
+      const QubitMask merged = MergeCones(cone.mask, ranked_cones);
 
-  QubitMask PackTile(QubitMask seed,
-                     const std::vector<ScoredTile>& ranked_seeds) const {
-    QubitMask tile = seed;
-    for (const auto& cone : ranked_seeds) {
-      const QubitMask merged = tile | cone.mask;
-      if (constraints_.Fits(merged)) tile = merged;
-    }
-    return tile;
-  }
+      // The highest-ranked cone already beats or ties every unchanged cone.
+      if (merged == cone.mask) continue;
 
-  template <typename Score>
-  QubitMask SelectBestTile(const std::vector<ScoredTile>& ranked_seeds,
-                           const Score& score) const {
-    // Packing can add more swap cost than useful work.
-    ScoredTile best = ranked_seeds.front();
-    for (const auto& seed : ranked_seeds) {
-      const QubitMask packed = PackTile(seed.mask, ranked_seeds);
-
-      // The best unpacked seed already beats or ties every unchanged seed.
-      if (packed == seed.mask) continue;
-
-      const ScoredTile candidate{score(packed), packed};
+      const ScoredQubits candidate{score(merged), merged};
       if (candidate > best) best = candidate;
     }
     return best.mask;
-  }
-
-  static Plan BuildPlan(const PendingGateList& pending_gates,
-                        QubitMask tile_mask) {
-    Plan plan;
-    BlockedQubits blocked;
-    // A global phase can still run after every tile qubit is blocked.
-    for (std::size_t i = 0; i < pending_gates.Size(); ++i) {
-      const auto& gate = pending_gates[i];
-      if (gate.TargetsFit(tile_mask) && !blocked.IsBlocked(gate)) {
-        plan.AddGate(i, gate.target_mask);
-      } else {
-        blocked.MarkBlocked(gate);
-      }
-    }
-    return plan;
   }
 
   const TileConstraints constraints_;

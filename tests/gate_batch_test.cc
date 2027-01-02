@@ -133,6 +133,18 @@ TEST(GateBatchPlannerTest, PacksIndependentConesAroundFixedLane) {
   EXPECT_EQ(plan.target_mask, MakeQubitMask({1, 2, 3, 4}));
 }
 
+TEST(GateBatchPlannerTest, PreservesIndicesAcrossInfeasibleCones) {
+  const TestCircuit circuit{
+      4, {GateCNot<float>::Create(0, 1, 2), GateCNot<float>::Create(1, 2, 3),
+          GateX<float>::Create(2, 1).ControlledBy({3}),
+          GateGPh<float>::Create(3, 0.5f), GateX<float>::Create(4, 0)}};
+  // The second CNOT needs three remap slots. Its dependency reaches the
+  // controlled X through q3, but the global phase and X on q0 can run.
+  const auto plan = FirstPlan(circuit, 3);
+  EXPECT_EQ(plan.gate_indices, (std::vector<std::size_t>{0, 3, 4}));
+  EXPECT_EQ(plan.target_mask, MakeQubitMask({0, 1, 2}));
+}
+
 TEST(GateBatchPlannerTest, OnlyDiagonalGatesCanPassDeferredCZ) {
   const TestCircuit circuit{
       5, {GateCZ<float>::Create(0, 1, 4), GateCZ<float>::Create(1, 1, 2),
