@@ -104,6 +104,24 @@ Plan FirstPlan(const TestCircuit& circuit, unsigned tile_qubits) {
   return Planner<float>(zones, gates, layout).PlanNextGateBatch(remap_cost);
 }
 
+TEST(GateBatchPlannerTest, RemapCostChangesWhichGatesArePacked) {
+  const TestCircuit circuit{
+      5, {GateX<float>::Create(0, 3), GateX<float>::Create(0, 4)}};
+  const auto gates = std::get<Gates>(Gates::FromCircuit(circuit, 6, 4));
+  const QubitZones zones{1, 3, 5};
+  const QubitLayout layout(5);
+  const Planner<float> planner(zones, gates, layout);
+
+  // Both swaps share one CPU pass. A backend with expensive q3 skips it.
+  const auto cpu = MakeCpuRemapCost(QubitsBelow(layout, zones.tile_qubits));
+  const auto costly_q3 = [](QubitMask tile) {
+    return Contains(tile, 3) ? 1.0 : 0.0;
+  };
+  EXPECT_EQ(planner.PlanNextGateBatch(cpu).target_mask, MakeQubitMask({3, 4}));
+  EXPECT_EQ(planner.PlanNextGateBatch(costly_q3).target_mask,
+            MakeQubitMask({4}));
+}
+
 TEST(GateBatchPlannerTest, PacksIndependentConesAroundFixedLane) {
   const TestCircuit circuit{
       6, {GateCZ<float>::Create(0, 1, 2), GateCZ<float>::Create(0, 3, 4),
