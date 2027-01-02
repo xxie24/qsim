@@ -128,17 +128,21 @@ class Planner {
           Stats* stats = nullptr)
       : constraints_(zones, layout), stats_(stats) {}
 
-  // Estimate the cost of each candidate logical tile in gate score units.
   template <typename RemapCost>
   Plan PlanNext(const PendingGateList& pending_gates,
                 const RemapCost& remap_cost_estimator) const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
-    const auto cones = CollectFeasibleCones(pending_gates);
-    const auto maximal_cones = cones.MaximalCones();
-    const auto ranked = RankCones(cones, maximal_cones, remap_cost_estimator);
-    if (ranked.empty()) return {};
 
-    const auto tile = SelectPackedTile(cones, ranked, remap_cost_estimator);
+    const auto cones = CollectFeasibleCones(pending_gates);
+    const auto score = [&](QubitMask tile) {
+      return cones.Work(tile) - remap_cost_estimator(tile);
+    };
+
+    const auto seeds = cones.MaximalCones();
+    const auto ranked_seeds = RankCones(seeds, score);
+    if (ranked_seeds.empty()) return {};
+
+    const auto tile = SelectBestTile(ranked_seeds, score);
     return BuildPlan(pending_gates, tile);
   }
 
@@ -216,50 +220,41 @@ class Planner {
     return cones;
   }
 
-  template <typename RemapCost>
-  static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
-                          const RemapCost& remap_cost_estimator) {
-    return cones.Work(tile) - remap_cost_estimator(tile);
-  }
-
-  template <typename RemapCost>
+  template <typename Score>
   static std::vector<ScoredTile> RankCones(
-      const FeasibleCones& cones, const std::vector<QubitMask>& maximal,
-      const RemapCost& remap_cost_estimator) {
-    std::vector<ScoredTile> ranked;
-    ranked.reserve(maximal.size());
-    for (QubitMask mask : maximal) {
-      ranked.push_back({ScoreTile(cones, mask, remap_cost_estimator), mask});
+      const std::vector<QubitMask>& seeds, const Score& score) {
+    std::vector<ScoredTile> ranked_seeds;
+    ranked_seeds.reserve(seeds.size());
+    for (QubitMask seed : seeds) {
+      ranked_seeds.push_back({score(seed), seed});
     }
 
-    std::sort(ranked.begin(), ranked.end(), std::greater<>());
-    return ranked;
+    std::sort(ranked_seeds.begin(), ranked_seeds.end(), std::greater<>());
+    return ranked_seeds;
   }
 
   QubitMask PackTile(QubitMask seed,
-                     const std::vector<ScoredTile>& ranked) const {
+                     const std::vector<ScoredTile>& ranked_seeds) const {
     QubitMask tile = seed;
-    for (const auto& cone : ranked) {
+    for (const auto& cone : ranked_seeds) {
       const QubitMask merged = tile | cone.mask;
       if (constraints_.Fits(merged)) tile = merged;
     }
     return tile;
   }
 
-  template <typename RemapCost>
-  QubitMask SelectPackedTile(
-      const FeasibleCones& cones, const std::vector<ScoredTile>& ranked,
-      const RemapCost& remap_cost_estimator) const {
+  template <typename Score>
+  QubitMask SelectBestTile(const std::vector<ScoredTile>& ranked_seeds,
+                           const Score& score) const {
     // Packing can add more swap cost than useful work.
-    ScoredTile best = ranked.front();
-    for (const auto& seed : ranked) {
-      const QubitMask packed = PackTile(seed.mask, ranked);
+    ScoredTile best = ranked_seeds.front();
+    for (const auto& seed : ranked_seeds) {
+      const QubitMask packed = PackTile(seed.mask, ranked_seeds);
 
       // The best unpacked seed already beats or ties every unchanged seed.
       if (packed == seed.mask) continue;
 
-      const ScoredTile candidate{
-          ScoreTile(cones, packed, remap_cost_estimator), packed};
+      const ScoredTile candidate{score(packed), packed};
       if (candidate > best) best = candidate;
     }
     return best.mask;
