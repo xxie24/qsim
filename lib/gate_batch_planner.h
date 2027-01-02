@@ -134,7 +134,7 @@ class Planner {
                 const RemapCost& remap_cost_estimator) const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
     const auto cones = CollectFeasibleCones(pending_gates);
-    const auto maximal_cones = KeepMaximalCones(cones.Candidates());
+    const auto maximal_cones = cones.MaximalCones();
     const auto ranked = RankCones(cones, maximal_cones, remap_cost_estimator);
     if (ranked.empty()) return {};
 
@@ -158,13 +158,45 @@ class Planner {
     std::vector<QubitMask> zero_or_one_target;
     std::vector<QubitMask> multi_target;
 
-    std::vector<QubitMask> Candidates() const {
+    std::vector<QubitMask> MaximalCones() const {
       std::vector<QubitMask> masks;
       masks.reserve(zero_or_one_target.size() + multi_target.size());
       masks.insert(
           masks.end(), zero_or_one_target.begin(), zero_or_one_target.end());
       masks.insert(masks.end(), multi_target.begin(), multi_target.end());
-      return masks;
+
+      // Remove duplicates, then visit larger masks before their subsets.
+      std::sort(masks.begin(), masks.end());
+      masks.erase(std::unique(masks.begin(), masks.end()), masks.end());
+      std::sort(masks.begin(), masks.end(), [](QubitMask a, QubitMask b) {
+        const unsigned pa = PopCount(a);
+        const unsigned pb = PopCount(b);
+        return pa != pb ? pa > pb : a < b;
+      });
+
+      std::vector<QubitMask> maximal;
+      maximal.reserve(masks.size());
+      for (QubitMask cone : masks) {
+        const bool is_subset = std::any_of(
+            maximal.begin(), maximal.end(),
+            [cone](QubitMask larger) { return (cone & larger) == cone; });
+        if (!is_subset) maximal.push_back(cone);
+      }
+      return maximal;
+    }
+
+    double Work(QubitMask tile) const {
+      constexpr double kGateWeight = 0.25;
+      constexpr double kMultiTargetBonus = 4.0;
+
+      // A gate can run when the tile contains its entire cone.
+      const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
+      const auto num_basic = std::count_if(
+          zero_or_one_target.begin(), zero_or_one_target.end(), fits);
+      const auto num_multi =
+          std::count_if(multi_target.begin(), multi_target.end(), fits);
+      return (num_basic + num_multi) * kGateWeight +
+             num_multi * kMultiTargetBonus;
     }
   };
 
@@ -184,44 +216,10 @@ class Planner {
     return cones;
   }
 
-  static std::vector<QubitMask> KeepMaximalCones(std::vector<QubitMask> cones) {
-    // Remove duplicates, then visit larger cones before their subsets.
-    std::sort(cones.begin(), cones.end());
-    cones.erase(std::unique(cones.begin(), cones.end()), cones.end());
-    std::sort(cones.begin(), cones.end(), [](QubitMask a, QubitMask b) {
-      const unsigned pa = PopCount(a);
-      const unsigned pb = PopCount(b);
-      return pa != pb ? pa > pb : a < b;
-    });
-
-    std::vector<QubitMask> maximal;
-    maximal.reserve(cones.size());
-    for (QubitMask cone : cones) {
-      const bool is_subset = std::any_of(
-          maximal.begin(), maximal.end(),
-          [cone](QubitMask larger) { return (cone & larger) == cone; });
-      if (!is_subset) maximal.push_back(cone);
-    }
-    return maximal;
-  }
-
-  static constexpr double kGateWeight = 0.25;
-  static constexpr double kMultiTargetBonus = 4.0;
-
   template <typename RemapCost>
   static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
                           const RemapCost& remap_cost_estimator) {
-    // A gate can run when the tile contains its entire cone.
-    const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
-    const auto& basic = cones.zero_or_one_target;
-    const auto& multi = cones.multi_target;
-    const auto num_basic = std::count_if(basic.begin(), basic.end(), fits);
-    const auto num_multi = std::count_if(multi.begin(), multi.end(), fits);
-
-    const double work =
-        (num_basic + num_multi) * kGateWeight + num_multi * kMultiTargetBonus;
-
-    return work - remap_cost_estimator(tile);
+    return cones.Work(tile) - remap_cost_estimator(tile);
   }
 
   template <typename RemapCost>
