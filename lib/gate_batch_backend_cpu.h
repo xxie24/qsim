@@ -174,9 +174,9 @@ class CpuGateBatchBackend {
                                    active_threads_)),
         state_data_(state.get()) {}
 
-  unsigned TileQubits() const { return partition_.tile_qubits; }
-
-  unsigned LaneQubits() const { return kLaneQubits; }
+  gate_batch::QubitZones Zones() const {
+    return {kLaneQubits, partition_.tile_qubits, partition_.num_state_qubits};
+  }
 
   bool Prepare() {
     if (active_threads_ == 0) {
@@ -194,9 +194,13 @@ class CpuGateBatchBackend {
     return true;
   }
 
-  auto RemapCostModel(const QubitLayout& layout) const {
+  auto MakeRemapCost(const QubitLayout& layout) const {
     return gate_batch::MakeCpuRemapCost(
         gate_batch::QubitsBelow(layout, partition_.tile_qubits));
+  }
+
+  void PlaceQubits(gate_batch::QubitMask targets, QubitLayout& layout) {
+    ApplySwaps(QubitPlacement::Place(targets, Zones(), layout));
   }
 
   void ApplySwaps(const std::vector<PositionSwap>& swaps) {

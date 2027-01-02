@@ -39,30 +39,30 @@ class Builder {
  public:
   using ExecutableBatch = std::vector<ExecutableGate<FP>>;
 
-  Builder(
-      const typename Fuser::Parameter& param, const QubitZones& zones,
-      const PendingGateList<FP>& pending_gates, Stats* stats = nullptr)
-      : param_(param), zones_(zones), pending_gates_(pending_gates),
-        stats_(stats) {}
+  Builder(const typename Fuser::Parameter& param, const QubitZones& zones,
+          Stats* stats = nullptr)
+      : param_(param), zones_(zones), stats_(stats) {}
 
   std::optional<ExecutableBatch> Build(
-      const Plan& plan, const QubitLayout& layout) const {
+      const PendingGateList<FP>& pending_gates, const Plan& plan,
+      const QubitLayout& layout) const {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     std::vector<MappedGate> mapped;
     mapped.reserve(plan.gate_indices.size());
-    for (const auto& [index, time] : ScheduleGates(plan)) {
-      mapped.push_back(MapGate(pending_gates_[index], layout, time));
+    for (const auto& [index, time] : ScheduleGates(pending_gates, plan)) {
+      mapped.push_back(MapGate(pending_gates[index], layout, time));
     }
     return FuseAndConvert(mapped);
   }
 
   // A single tile needs no scheduling. Preserve the original circuit times.
   std::optional<ExecutableBatch> BuildSingleTile(
+      const PendingGateList<FP>& pending_gates,
       const QubitLayout& layout) const {
     const ScopedTimer timer(stats_ ? &stats_->fuse_seconds : nullptr);
     std::vector<MappedGate> mapped;
-    mapped.reserve(pending_gates_.Size());
-    for (const auto& pending : pending_gates_) {
+    mapped.reserve(pending_gates.Size());
+    for (const auto& pending : pending_gates) {
       mapped.push_back(MapGate(pending, layout, pending.gate->time));
     }
     return FuseAndConvert(mapped);
@@ -78,7 +78,8 @@ class Builder {
 
   // Sort the schedule before constructing mapped gates. Stable sorting
   // preserves the planner's order among gates in the same layer.
-  std::vector<ScheduledGate> ScheduleGates(const Plan& plan) const {
+  std::vector<ScheduledGate> ScheduleGates(
+      const PendingGateList<FP>& pending_gates, const Plan& plan) const {
     std::vector<ScheduledGate> schedule;
     schedule.reserve(plan.gate_indices.size());
 
@@ -86,7 +87,7 @@ class Builder {
     // gates can share a layer.
     std::vector<unsigned> next_time(zones_.num_qubits, 0);
     for (std::size_t index : plan.gate_indices) {
-      const auto all_mask = pending_gates_[index].all_mask;
+      const auto all_mask = pending_gates[index].all_mask;
       unsigned time = 0;
       ForEachQubit(all_mask, [&](unsigned q) {
         time = std::max(time, next_time[q]);
@@ -192,7 +193,6 @@ class Builder {
 
   const typename Fuser::Parameter& param_;
   const QubitZones zones_;
-  const PendingGateList<FP>& pending_gates_;
   Stats* stats_;
 };
 

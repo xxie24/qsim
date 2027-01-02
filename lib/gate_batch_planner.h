@@ -124,21 +124,22 @@ class Planner {
  public:
   using PendingGateList = gate_batch::PendingGateList<FP>;
 
-  Planner(
-      const QubitZones& zones, const PendingGateList& pending_gates,
-      const QubitLayout& layout, Stats* stats = nullptr)
-      : constraints_(zones, layout),
-        pending_gates_(pending_gates),
-        stats_(stats) {}
+  Planner(const QubitZones& zones, const QubitLayout& layout,
+          Stats* stats = nullptr)
+      : constraints_(zones, layout), stats_(stats) {}
 
   // Estimate the cost of each candidate logical tile in gate score units.
   template <typename RemapCost>
-  Plan PlanNextGateBatch(const RemapCost& remap_cost) const {
+  Plan PlanNext(const PendingGateList& pending_gates,
+                const RemapCost& remap_cost_estimator) const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
-    const auto cones = CollectFeasibleCones();
+    const auto cones = CollectFeasibleCones(pending_gates);
     const auto maximal_cones = KeepMaximalCones(cones.Candidates());
-    const auto ranked = RankCones(cones, maximal_cones, remap_cost);
-    return BuildPackedPlan(cones, ranked, remap_cost);
+    const auto ranked = RankCones(cones, maximal_cones, remap_cost_estimator);
+    if (ranked.empty()) return {};
+
+    const auto tile = SelectPackedTile(cones, ranked, remap_cost_estimator);
+    return BuildPlan(pending_gates, tile);
   }
 
  private:
@@ -167,10 +168,11 @@ class Planner {
     }
   };
 
-  FeasibleCones CollectFeasibleCones() const {
+  FeasibleCones CollectFeasibleCones(
+      const PendingGateList& pending_gates) const {
     ConeHistory history;
     FeasibleCones cones;
-    for (const auto& gate : pending_gates_) {
+    for (const auto& gate : pending_gates) {
       // Even a cone that exceeds capacity constrains later gates.
       const auto cone = history.Advance(gate);
       if (!constraints_.Fits(cone)) continue;
@@ -208,7 +210,7 @@ class Planner {
 
   template <typename RemapCost>
   static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
-                          const RemapCost& remap_cost) {
+                          const RemapCost& remap_cost_estimator) {
     // A gate can run when the tile contains its entire cone.
     const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
     const auto& basic = cones.zero_or_one_target;
@@ -219,17 +221,17 @@ class Planner {
     const double work =
         (num_basic + num_multi) * kGateWeight + num_multi * kMultiTargetBonus;
 
-    return work - remap_cost(tile);
+    return work - remap_cost_estimator(tile);
   }
 
   template <typename RemapCost>
   static std::vector<ScoredTile> RankCones(
       const FeasibleCones& cones, const std::vector<QubitMask>& maximal,
-      const RemapCost& remap_cost) {
+      const RemapCost& remap_cost_estimator) {
     std::vector<ScoredTile> ranked;
     ranked.reserve(maximal.size());
     for (QubitMask mask : maximal) {
-      ranked.push_back({ScoreTile(cones, mask, remap_cost), mask});
+      ranked.push_back({ScoreTile(cones, mask, remap_cost_estimator), mask});
     }
 
     std::sort(ranked.begin(), ranked.end(), std::greater<>());
@@ -247,11 +249,9 @@ class Planner {
   }
 
   template <typename RemapCost>
-  Plan BuildPackedPlan(
+  QubitMask SelectPackedTile(
       const FeasibleCones& cones, const std::vector<ScoredTile>& ranked,
-      const RemapCost& remap_cost) const {
-    if (ranked.empty()) return {};
-
+      const RemapCost& remap_cost_estimator) const {
     // Packing can add more swap cost than useful work.
     ScoredTile best = ranked.front();
     for (const auto& seed : ranked) {
@@ -260,18 +260,20 @@ class Planner {
       // The best unpacked seed already beats or ties every unchanged seed.
       if (packed == seed.mask) continue;
 
-      const ScoredTile candidate{ScoreTile(cones, packed, remap_cost), packed};
+      const ScoredTile candidate{
+          ScoreTile(cones, packed, remap_cost_estimator), packed};
       if (candidate > best) best = candidate;
     }
-    return BuildPlan(best.mask);
+    return best.mask;
   }
 
-  Plan BuildPlan(QubitMask tile_mask) const {
+  static Plan BuildPlan(const PendingGateList& pending_gates,
+                        QubitMask tile_mask) {
     Plan plan;
     BlockedQubits blocked;
     // A global phase can still run after every tile qubit is blocked.
-    for (std::size_t i = 0; i < pending_gates_.Size(); ++i) {
-      const auto& gate = pending_gates_[i];
+    for (std::size_t i = 0; i < pending_gates.Size(); ++i) {
+      const auto& gate = pending_gates[i];
       if (gate.TargetsFit(tile_mask) && !blocked.IsBlocked(gate)) {
         plan.AddGate(i, gate.target_mask);
       } else {
@@ -282,7 +284,6 @@ class Planner {
   }
 
   const TileConstraints constraints_;
-  const PendingGateList& pending_gates_;
   Stats* stats_;
 };
 

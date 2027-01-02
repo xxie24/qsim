@@ -64,7 +64,6 @@ class GateBatchRunner {
 
  private:
   using Planner = typename GateBatchAlgorithms::GateBatchPlanner;
-  using QubitPlacement = typename GateBatchBackend::QubitPlacement;
 
   template <typename ObserverFunc>
   using EnableIfObserverFunc = std::enable_if_t<
@@ -185,7 +184,7 @@ class GateBatchRunner {
       QubitLayout& layout)
       : param_(param),
         backend_(param, num_qubits, state, &stats_),
-        zones_{backend_.LaneQubits(), backend_.TileQubits(), num_qubits},
+        zones_(backend_.Zones()),
         layout_(layout),
         rgen_(param.seed) {
     assert(layout_.NumQubits() == num_qubits);
@@ -274,7 +273,7 @@ class GateBatchRunner {
 
   bool SimulateSingleTile(
       const Builder& builder, PendingGateList& pending_gates) {
-    const auto gates = builder.BuildSingleTile(layout_);
+    const auto gates = builder.BuildSingleTile(pending_gates, layout_);
     if (!gates) return ReportBuildFailure();
     backend_.ExecuteBatch(*gates);
     pending_gates.MarkWindowCompleted();
@@ -287,23 +286,23 @@ class GateBatchRunner {
   }
 
   bool ExecuteWindow(PendingGateList& pending_gates) {
-    if (!pending_gates.HasPendingGates()) return true;
+    if (pending_gates.empty()) return true;
 
-    const Builder builder(param_, zones_, pending_gates, &stats_);
-    if (zones_.IsSingleTile()) return SimulateSingleTile(builder, pending_gates);
+    const Builder builder(param_, zones_, &stats_);
+    if (zones_.IsSingleTile()) {
+      return SimulateSingleTile(builder, pending_gates);
+    }
 
-    const Planner planner(zones_, pending_gates, layout_, &stats_);
+    const Planner planner(zones_, layout_, &stats_);
 
-    while (pending_gates.HasPendingGates()) {
-      const auto plan =
-          planner.PlanNextGateBatch(backend_.RemapCostModel(layout_));
-      if (plan.gate_indices.empty()) return ReportPlanningFailure();
+    while (!pending_gates.empty()) {
+      const auto remap_cost_estimator = backend_.MakeRemapCost(layout_);
+      const auto plan = planner.PlanNext(pending_gates, remap_cost_estimator);
+      if (plan.empty()) return ReportPlanningFailure();
 
-      const auto swaps =
-          QubitPlacement::Place(plan.target_mask, zones_, layout_);
-      backend_.ApplySwaps(swaps);
+      backend_.PlaceQubits(plan.target_mask, layout_);
 
-      const auto gates = builder.Build(plan, layout_);
+      const auto gates = builder.Build(pending_gates, plan, layout_);
       if (!gates) return ReportBuildFailure();
 
       backend_.ExecuteBatch(*gates);

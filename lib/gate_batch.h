@@ -288,6 +288,8 @@ struct Plan {
   std::vector<std::size_t> gate_indices;
   QubitMask target_mask = 0;  // Union of the gates' logical targets.
 
+  bool empty() const { return gate_indices.empty(); }
+
   void AddGate(std::size_t index, QubitMask targets) {
     gate_indices.push_back(index);
     target_mask |= targets;
@@ -358,7 +360,7 @@ class PendingGateList {
   auto begin() const { return gates_.begin() + first_pending_; }
   auto end() const { return gates_.begin() + gate_end_; }
   std::size_t Size() const { return gate_end_ - first_pending_; }
-  bool HasPendingGates() const { return first_pending_ < gate_end_; }
+  bool empty() const { return first_pending_ == gate_end_; }
   const PendingGate& operator[](std::size_t i) const {
     assert(i < Size());
     return begin()[i];

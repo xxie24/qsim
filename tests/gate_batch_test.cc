@@ -100,8 +100,10 @@ Plan FirstPlan(const TestCircuit& circuit, unsigned tile_qubits) {
   const auto gates = std::get<Gates>(Gates::FromCircuit(circuit, 6, 4));
   const QubitZones zones{1, tile_qubits, circuit.num_qubits};
   const QubitLayout layout(circuit.num_qubits);
-  const auto remap_cost = MakeCpuRemapCost(QubitsBelow(layout, tile_qubits));
-  return Planner<float>(zones, gates, layout).PlanNextGateBatch(remap_cost);
+  const auto remap_cost_estimator =
+      MakeCpuRemapCost(QubitsBelow(layout, tile_qubits));
+  const Planner<float> planner(zones, layout);
+  return planner.PlanNext(gates, remap_cost_estimator);
 }
 
 TEST(GateBatchPlannerTest, RemapCostChangesWhichGatesArePacked) {
@@ -110,16 +112,15 @@ TEST(GateBatchPlannerTest, RemapCostChangesWhichGatesArePacked) {
   const auto gates = std::get<Gates>(Gates::FromCircuit(circuit, 6, 4));
   const QubitZones zones{1, 3, 5};
   const QubitLayout layout(5);
-  const Planner<float> planner(zones, gates, layout);
+  const Planner<float> planner(zones, layout);
 
   // Both swaps share one CPU pass. A backend with expensive q3 skips it.
   const auto cpu = MakeCpuRemapCost(QubitsBelow(layout, zones.tile_qubits));
   const auto costly_q3 = [](QubitMask tile) {
     return Contains(tile, 3) ? 1.0 : 0.0;
   };
-  EXPECT_EQ(planner.PlanNextGateBatch(cpu).target_mask, MakeQubitMask({3, 4}));
-  EXPECT_EQ(planner.PlanNextGateBatch(costly_q3).target_mask,
-            MakeQubitMask({4}));
+  EXPECT_EQ(planner.PlanNext(gates, cpu).target_mask, MakeQubitMask({3, 4}));
+  EXPECT_EQ(planner.PlanNext(gates, costly_q3).target_mask, MakeQubitMask({4}));
 }
 
 TEST(GateBatchPlannerTest, PacksIndependentConesAroundFixedLane) {
@@ -260,8 +261,9 @@ TEST(GateBatchBuilderTest, LocalControlsDoNotAffectTileSelection) {
     auto result = Gates::FromCircuit(circuit, 6, 4);
     ASSERT_TRUE(std::holds_alternative<Gates>(result));
     const auto& pending = std::get<Gates>(result);
-    Builder<float, Fuser> builder(param, zones, pending);
-    const auto batch = builder.Build({{0}, pending[0].target_mask}, layout);
+    Builder<float, Fuser> builder(param, zones);
+    const auto batch =
+        builder.Build(pending, {{0}, pending[0].target_mask}, layout);
     ASSERT_TRUE(batch.has_value());
     ASSERT_EQ(batch->size(), 1);
 
@@ -296,8 +298,9 @@ TEST(GateBatchBuilderTest, RemapsTargetsAndSplitsControlsInPhysicalOrder) {
   const QubitZones zones{0, 4, 6};
   using Fuser = MultiQubitGateFuser<IO>;
   Fuser::Parameter param;
-  Builder<float, Fuser> builder(param, zones, pending);
-  const auto batch = builder.Build({{0}, pending[0].target_mask}, layout);
+  Builder<float, Fuser> builder(param, zones);
+  const auto batch =
+      builder.Build(pending, {{0}, pending[0].target_mask}, layout);
   ASSERT_TRUE(batch.has_value());
   ASSERT_EQ(batch->size(), 1);
 
@@ -341,7 +344,7 @@ TEST(PendingGateListTest, MeasuresBeforeObservingAtTheSameTime) {
   gates.MarkMeasurementCompleted();
 
   EXPECT_EQ(gates.OpenNextWindow(2), nullptr);
-  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_TRUE(gates.empty());
   EXPECT_EQ(gates.OpenNextWindow(), nullptr);
   ASSERT_EQ(gates.Size(), 1);
   EXPECT_EQ(gates[0].gate->time, 3);
@@ -412,7 +415,7 @@ TEST(PendingGateListTest, CompactionPreservesOrderAndLaterWindows) {
   gates.MarkCompleted({{0}, gates[0].target_mask});
   EXPECT_EQ(times(), (std::vector<unsigned>{2}));
   gates.MarkCompleted({{0}, gates[0].target_mask});
-  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_TRUE(gates.empty());
   gates.MarkMeasurementCompleted();
   EXPECT_FALSE(gates.AllOperationsCompleted());
 
@@ -448,7 +451,7 @@ TEST(PendingGateListTest, MeasurementsFollowAllGatesAtTheirTime) {
 
     EXPECT_EQ(gates.Size(), expected_sizes[i]);
     gates.MarkWindowCompleted();
-    EXPECT_FALSE(gates.HasPendingGates());
+    EXPECT_TRUE(gates.empty());
     EXPECT_FALSE(gates.AllOperationsCompleted());
     EXPECT_EQ(gates.OpenNextWindow(), measurement);
     gates.MarkMeasurementCompleted();
@@ -465,7 +468,7 @@ TEST(PendingGateListTest, RepeatedObservationsDoNotReplayGates) {
   auto& gates = std::get<Gates>(result);
 
   gates.OpenNextWindow(0);
-  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_TRUE(gates.empty());
   EXPECT_FALSE(gates.AllOperationsCompleted());
   gates.OpenNextWindow(1);
   ASSERT_EQ(gates.Size(), 1);
@@ -473,9 +476,9 @@ TEST(PendingGateListTest, RepeatedObservationsDoNotReplayGates) {
   gates.MarkWindowCompleted();
 
   gates.OpenNextWindow(1);
-  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_TRUE(gates.empty());
   gates.OpenNextWindow(2);
-  EXPECT_FALSE(gates.HasPendingGates());
+  EXPECT_TRUE(gates.empty());
   EXPECT_FALSE(gates.AllOperationsCompleted());
   gates.OpenNextWindow();
   ASSERT_EQ(gates.Size(), 1);
