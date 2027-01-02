@@ -100,7 +100,8 @@ Plan FirstPlan(const TestCircuit& circuit, unsigned tile_qubits) {
   const auto gates = std::get<Gates>(Gates::FromCircuit(circuit, 6, 4));
   const QubitZones zones{1, tile_qubits, circuit.num_qubits};
   const QubitLayout layout(circuit.num_qubits);
-  return Planner<float>(zones, gates, layout).PlanNextGateBatch();
+  const auto remap_cost = MakeCpuRemapCost(QubitsBelow(layout, tile_qubits));
+  return Planner<float>(zones, gates, layout).PlanNextGateBatch(remap_cost);
 }
 
 TEST(GateBatchPlannerTest, PacksIndependentConesAroundFixedLane) {

@@ -62,6 +62,16 @@ struct GreedyQubitPlacement {
   }
 };
 
+// All swaps in a batch share the cost of one pass over the state.
+inline auto MakeCpuRemapCost(QubitMask resident) {
+  return [resident](QubitMask targets) {
+    constexpr double kRemapCost = 0.5;
+    constexpr double kSwapCost = 1.0 / 16;
+    const unsigned swaps = PopCount(targets & ~resident);
+    return swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
+  };
+}
+
 // Leave thread placement to the OpenMP runtime and the caller.
 inline unsigned ActiveThreadCount(unsigned num_threads) {
   if (num_threads == 0) return 0;  // Prepare() rejects an invalid request.
@@ -182,6 +192,11 @@ class CpuGateBatchBackend {
     }
     LogTileSize();
     return true;
+  }
+
+  auto RemapCostModel(const QubitLayout& layout) const {
+    return gate_batch::MakeCpuRemapCost(
+        gate_batch::QubitsBelow(layout, partition_.tile_qubits));
   }
 
   void ApplySwaps(const std::vector<PositionSwap>& swaps) {

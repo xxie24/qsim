@@ -295,7 +295,8 @@ class GateBatchRunner {
     const Planner planner(zones_, pending_gates, layout_, &stats_);
 
     while (pending_gates.HasPendingGates()) {
-      const auto plan = planner.PlanNextGateBatch();
+      const auto plan =
+          planner.PlanNextGateBatch(backend_.RemapCostModel(layout_));
       if (plan.gate_indices.empty()) return ReportPlanningFailure();
 
       const auto swaps =

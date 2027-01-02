@@ -29,6 +29,7 @@
 #include "gate.h"
 #include "matrix.h"
 #include "operation_base.h"
+#include "qubit_layout.h"
 #include "util.h"
 
 namespace qsim {
@@ -42,6 +43,14 @@ using QubitMask = std::uint64_t;
 inline QubitMask MakeQubitMask(const Qubits& qubits) {
   QubitMask mask = 0;
   for (unsigned q : qubits) mask |= QubitMask{1} << q;
+  return mask;
+}
+
+inline QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
+  QubitMask mask = 0;
+  for (unsigned p = 0; p < end; ++p) {
+    mask |= QubitMask{1} << layout.LogicalQubitAt(p);
+  }
   return mask;
 }
 

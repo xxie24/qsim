@@ -32,14 +32,6 @@
 namespace qsim {
 namespace gate_batch {
 
-inline QubitMask QubitsBelow(const QubitLayout& layout, unsigned end) {
-  QubitMask mask = 0;
-  for (unsigned p = 0; p < end; ++p) {
-    mask |= QubitMask{1} << layout.LogicalQubitAt(p);
-  }
-  return mask;
-}
-
 // Fixed SIMD lanes occupy tile positions even when no gate targets them.
 struct TileConstraints {
   TileConstraints(const QubitZones& zones, const QubitLayout& layout)
@@ -137,16 +129,16 @@ class Planner {
       const QubitLayout& layout, Stats* stats = nullptr)
       : constraints_(zones, layout),
         pending_gates_(pending_gates),
-        layout_(layout),
         stats_(stats) {}
 
-  Plan PlanNextGateBatch() const {
+  // Estimate the cost of each candidate logical tile in gate score units.
+  template <typename RemapCost>
+  Plan PlanNextGateBatch(const RemapCost& remap_cost) const {
     const ScopedTimer timer(stats_ ? &stats_->plan_seconds : nullptr);
     const auto cones = CollectFeasibleCones();
     const auto maximal_cones = KeepMaximalCones(cones.Candidates());
-    const auto resident = QubitsBelow(layout_, constraints_.tile_qubits);
-    const auto ranked = RankCones(cones, maximal_cones, resident);
-    return BuildPackedPlan(cones, ranked, resident);
+    const auto ranked = RankCones(cones, maximal_cones, remap_cost);
+    return BuildPackedPlan(cones, ranked, remap_cost);
   }
 
  private:
@@ -211,15 +203,12 @@ class Planner {
     return maximal;
   }
 
-  // These relative weights favor multi-target gates. Moving any qubit
-  // costs a remap pass, but more swaps can share that pass.
   static constexpr double kGateWeight = 0.25;
   static constexpr double kMultiTargetBonus = 4.0;
-  static constexpr double kRemapCost = 0.5;
-  static constexpr double kSwapCost = 1.0 / 16;
 
+  template <typename RemapCost>
   static double ScoreTile(const FeasibleCones& cones, QubitMask tile,
-                          QubitMask resident) {
+                          const RemapCost& remap_cost) {
     // A gate can run when the tile contains its entire cone.
     const auto fits = [tile](QubitMask mask) { return (mask & ~tile) == 0; };
     const auto& basic = cones.zero_or_one_target;
@@ -230,18 +219,17 @@ class Planner {
     const double work =
         (num_basic + num_multi) * kGateWeight + num_multi * kMultiTargetBonus;
 
-    const unsigned swaps = PopCount(tile & ~resident);
-    const double cost = swaps == 0 ? 0.0 : kRemapCost + swaps * kSwapCost;
-    return work - cost;
+    return work - remap_cost(tile);
   }
 
+  template <typename RemapCost>
   static std::vector<ScoredTile> RankCones(
       const FeasibleCones& cones, const std::vector<QubitMask>& maximal,
-      QubitMask resident) {
+      const RemapCost& remap_cost) {
     std::vector<ScoredTile> ranked;
     ranked.reserve(maximal.size());
     for (QubitMask mask : maximal) {
-      ranked.push_back({ScoreTile(cones, mask, resident), mask});
+      ranked.push_back({ScoreTile(cones, mask, remap_cost), mask});
     }
 
     std::sort(ranked.begin(), ranked.end(), std::greater<>());
@@ -258,9 +246,10 @@ class Planner {
     return tile;
   }
 
+  template <typename RemapCost>
   Plan BuildPackedPlan(
       const FeasibleCones& cones, const std::vector<ScoredTile>& ranked,
-      QubitMask resident) const {
+      const RemapCost& remap_cost) const {
     if (ranked.empty()) return {};
 
     // Packing can add more swap cost than useful work.
@@ -271,7 +260,7 @@ class Planner {
       // The best unpacked seed already beats or ties every unchanged seed.
       if (packed == seed.mask) continue;
 
-      const ScoredTile candidate{ScoreTile(cones, packed, resident), packed};
+      const ScoredTile candidate{ScoreTile(cones, packed, remap_cost), packed};
       if (candidate > best) best = candidate;
     }
     return BuildPlan(best.mask);
@@ -294,7 +283,6 @@ class Planner {
 
   const TileConstraints constraints_;
   const PendingGateList& pending_gates_;
-  const QubitLayout& layout_;
   Stats* stats_;
 };
 
